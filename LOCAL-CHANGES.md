@@ -21,11 +21,11 @@ This is PuTTY 0.85 with a few additions for my own convenience.
 
 ## putty.ini
 
-`putty.exe`와 같은 폴더에 둡니다. 구역 이름은 `[KiTTY]`와 `[PuTTY]` 둘 다 읽습니다.
+`putty.exe`와 같은 폴더에 둡니다. 구역 이름은 `[PuTTY]`입니다. KiTTY에서 쓰던 파일도 그대로 쓸 수 있도록 `[KiTTY]`도 읽습니다.
 파일은 ANSI(CP949) 또는 영문만으로 저장하세요. UTF-8 BOM이 붙으면 첫 줄을 읽지 못합니다.
 
 ```ini
-[KiTTY]
+[PuTTY]
 TabSupport=cmdline
 TabTitleBar=yes
 TabTiled=yes

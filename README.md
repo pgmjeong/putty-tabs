@@ -33,7 +33,7 @@ build-local.bat
 1. `putty.exe`와 같은 폴더에 `putty.ini`를 만듭니다. ANSI(CP949)나 영문만으로 저장하세요.
 
    ```ini
-   [KiTTY]
+   [PuTTY]
    TabSupport=yes
    TabTitleBar=yes
    TabWindowSize=80%x70%
