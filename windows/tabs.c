@@ -575,6 +575,71 @@ static int SenderIsOurselves( DWORD pid )
     return ok ;
 }
 
+/* The dpi of the monitor a window is on. Looked up rather than linked to:
+   it came with Windows 10, and older ones have a single dpi for everything. */
+static int WindowDpi( HWND hwnd )
+{
+    typedef UINT (WINAPI *GETDPIFORWINDOW)( HWND ) ;
+    static GETDPIFORWINDOW fn = NULL ;
+    static int looked = 0 ;
+    int dpi = 0 ;
+    if( !looked ) {
+        looked = 1 ;
+        fn = (GETDPIFORWINDOW)(void*)GetProcAddress(
+                 GetModuleHandleA("user32.dll"), "GetDpiForWindow" ) ;
+    }
+    if( fn ) dpi = (int)fn( hwnd ) ;
+    if( dpi<=0 ) {
+        HDC hdc = GetDC( hwnd ) ;
+        if( hdc ) {
+            dpi = GetDeviceCaps( hdc, LOGPIXELSX ) ;
+            ReleaseDC( hwnd, hdc ) ;
+        }
+    }
+    return dpi>0 ? dpi : 96 ;
+}
+
+/* a frame metric at the dpi of the master window */
+static int FrameMetric( int index )
+{
+    typedef int (WINAPI *GETMETRICFORDPI)( int, UINT ) ;
+    static GETMETRICFORDPI fn = NULL ;
+    static int looked = 0 ;
+    if( !looked ) {
+        looked = 1 ;
+        fn = (GETMETRICFORDPI)(void*)GetProcAddress(
+                 GetModuleHandleA("user32.dll"), "GetSystemMetricsForDpi" ) ;
+    }
+    return fn ? fn( index, (UINT)g_dpi ) : GetSystemMetrics( index ) ;
+}
+
+/* The shell message font at g_dpi. Windows reports it at the dpi of the
+   system, which is that of the main monitor and not always ours; unlike the
+   fixed 8pt DEFAULT_GUI_FONT stock object it does follow the scaling. */
+static void MakeStripFont(void)
+{
+    NONCLIENTMETRICSA ncm ;
+    HFONT old = g_hFont ;
+    HDC hdc = GetDC( NULL ) ;
+    int sys = hdc ? GetDeviceCaps( hdc, LOGPIXELSY ) : 96 ;
+    if( hdc ) ReleaseDC( NULL, hdc ) ;
+    if( sys<=0 ) sys = 96 ;
+    g_hFont = NULL ;
+    memset( &ncm, 0, sizeof(ncm) ) ;
+    ncm.cbSize = sizeof(ncm) ;
+    if( SystemParametersInfoA( SPI_GETNONCLIENTMETRICS,
+                               sizeof(ncm), &ncm, 0 ) ) {
+        ncm.lfMessageFont.lfHeight =
+            MulDiv( ncm.lfMessageFont.lfHeight, g_dpi, sys ) ;
+        g_hFont = CreateFontIndirectA( &ncm.lfMessageFont ) ;
+    }
+    if( !g_hFont ) g_hFont = (HFONT)GetStockObject( DEFAULT_GUI_FONT ) ;
+    if( g_hTab  ) SendMessageA( g_hTab,  WM_SETFONT, (WPARAM)g_hFont, TRUE ) ;
+    if( g_hPlus ) SendMessageA( g_hPlus, WM_SETFONT, (WPARAM)g_hFont, TRUE ) ;
+    if( old && old != (HFONT)GetStockObject(DEFAULT_GUI_FONT) )
+        DeleteObject( old ) ;
+}
+
 /* 96 dpi design values scaled to the master window */
 static int Scale( int v )
 {
@@ -2072,23 +2137,8 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
     switch( message ) {
       case WM_CREATE:
         g_hMaster = hwnd ;
-        {   HDC hdc = GetDC( hwnd ) ;
-            if( hdc ) {
-                g_dpi = GetDeviceCaps( hdc, LOGPIXELSX ) ;
-                ReleaseDC( hwnd, hdc ) ;
-            }
-            if( g_dpi<=0 ) g_dpi = 96 ;
-        }
-        {   /* the shell message font already follows the system dpi, unlike
-               the fixed 8pt DEFAULT_GUI_FONT stock object */
-            NONCLIENTMETRICSA ncm ;
-            memset( &ncm, 0, sizeof(ncm) ) ;
-            ncm.cbSize = sizeof(ncm) ;
-            if( SystemParametersInfoA( SPI_GETNONCLIENTMETRICS,
-                                       sizeof(ncm), &ncm, 0 ) )
-                g_hFont = CreateFontIndirectA( &ncm.lfMessageFont ) ;
-            if( !g_hFont ) g_hFont = (HFONT)GetStockObject( DEFAULT_GUI_FONT ) ;
-        }
+        g_dpi = WindowDpi( hwnd ) ;
+        MakeStripFont() ;
         g_hTab = CreateWindowExA( 0, WC_TABCONTROLA, "",
                     WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|TCS_FOCUSONBUTTONDOWN|
                     /* FIXEDWIDTH so that TabCtrl_SetItemSize() actually
@@ -2120,6 +2170,23 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
         MasterLayout() ;
         return 0 ;
 
+      case 0x02E0: /* WM_DPICHANGED */ {
+        /* Moved to a monitor with another scaling, or the scaling of this
+           one was changed. Windows proposes a rectangle that keeps the
+           window the same apparent size; everything inside is laid out
+           again for it. The terminals look after their own fonts. */
+        const RECT *r = (const RECT*)lParam ;
+        g_dpi = HIWORD(wParam) ;
+        if( g_dpi<=0 ) g_dpi = 96 ;
+        MakeStripFont() ;
+        SetWindowPos( hwnd, NULL, r->left, r->top,
+                      r->right - r->left, r->bottom - r->top,
+                      SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED ) ;
+        MasterLayout() ;
+        RedrawWindow( hwnd, NULL, NULL,
+                      RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN ) ;
+        return 0 ; }
+
       case WM_GETMINMAXINFO: {
         /* A window whose caption is part of its client area has nothing
            holding its height up, and every pixel dragged off the bottom
@@ -2146,8 +2213,8 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
                out, but hand the caption band to the client area */
             p->rgrc[0].top = top ;
             if( IsZoomed(hwnd) )
-                p->rgrc[0].top += GetSystemMetrics(SM_CYSIZEFRAME)
-                                + GetSystemMetrics(SM_CXPADDEDBORDER) ;
+                p->rgrc[0].top += FrameMetric(SM_CYSIZEFRAME)
+                                + FrameMetric(SM_CXPADDEDBORDER) ;
             return r ;
         }
         break ;

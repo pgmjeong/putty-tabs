@@ -14,6 +14,7 @@
 #include "putty-rc.h"
 #include "win-gui-seat.h"
 #include "storage.h"
+#include "extras.h"
 #include "dialog.h"
 #include "licence.h"
 
@@ -522,12 +523,26 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     const int DEMO_SCREENSHOT_TIMER_ID = 1230;
     HWND treeview;
     struct treeview_faff tvfaff;
+    /* LOCAL: dialog units added to the height, 8 for each extra list line */
+    const int extra = 8 * (config_session_lines() - CONFIG_LINES_STD);
 
     switch (msg) {
       case WM_INITDIALOG:
         pds_initdialog_start(pds, hwnd);
 
-        pds_create_controls(pds, TREE_BASE, IDCX_STDBASE, 3, 3, 235, "");
+        if (extra) {                   /* LOCAL */
+            RECT rw, rx;
+            rx.left = rx.top = rx.right = 0;
+            rx.bottom = extra;
+            MapDialogRect(hwnd, &rx);
+            GetWindowRect(hwnd, &rw);
+            SetWindowPos(hwnd, NULL, 0, 0, rw.right - rw.left,
+                         rw.bottom - rw.top + rx.bottom,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        pds_create_controls(pds, TREE_BASE, IDCX_STDBASE, 3, 3, 235 + extra,
+                            "");
 
         SendMessage(hwnd, WM_SETICON, (WPARAM) ICON_BIG,
                     (LPARAM) LoadIcon(hinst, MAKEINTRESOURCE(IDI_CFGICON)));
@@ -559,7 +574,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             r.left = 3;
             r.right = r.left + 95;
             r.top = 13;
-            r.bottom = r.top + 219;
+            r.bottom = r.top + 219 + extra;
             MapDialogRect(hwnd, &r);
             treeview = CreateWindowEx(WS_EX_CLIENTEDGE, WC_TREEVIEW, "",
                                       WS_CHILD | WS_VISIBLE |

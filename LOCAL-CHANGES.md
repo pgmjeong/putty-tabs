@@ -16,6 +16,7 @@ This is PuTTY 0.85 with a few additions for my own convenience.
 | 자동 로그인 | 세션에 비밀번호를 저장해 두고 첫 비밀번호 질문에 자동으로 답합니다. | `conf.h`, `settings.c`, `cmdline.c`, `config.c` |
 | 기본 글꼴 | 글꼴을 따로 저장하지 않은 세션은 D2Coding 10pt로 뜹니다. D2Coding이 설치되어 있지 않으면 원본처럼 Courier New를 씁니다. | `windows/utils/defaults.c` |
 | 세션 폴더 | 저장된 세션과 서버 호스트 키를 레지스트리 대신 실행 파일 옆의 폴더에 둡니다. | `windows/filestore.c`, `windows/filestore.h`, `windows/storage.c` |
+| 설정 창 크기 | 저장된 세션 목록의 줄 수를 정하고, 설정 창도 그만큼 키웁니다. | `config.c`, `windows/dialog.c`, `windows/extras.c` |
 | 크래시 기록 | 프로그램이 죽으면 `crash` 폴더에 보고서와 덤프를 남깁니다. 탭이 사라진 이유는 `crash\tabs.log`에 적힙니다. | `windows/extras.c` |
 
 ## putty.ini
@@ -42,6 +43,13 @@ ScrollBarWidth=50%
 | `TabWindowSize` | `1280x800`, `80%x70%`, `1280x800+40+40`, `max` | 탭 창이 처음 뜰 때의 크기. `%`는 작업 영역 기준. 크기만 쓰면 화면 가운데에 놓습니다. bat 파일 안에서는 `%`를 `%%`로 씁니다. |
 | `savemode` | `dir` | 아래 "세션 폴더"를 씁니다. 없으면 원본처럼 레지스트리를 씁니다. |
 | `ScrollBarWidth` | `8`(픽셀) 또는 `50%` | 스크롤바 너비. 없거나 0이면 시스템 스크롤바 그대로. |
+
+`[ConfigBox]` 구역의 `height`는 설정 창의 세션 목록에 보일 줄 수입니다(기본 7). 설정 창도 함께 커지며, 화면보다 커지지는 않습니다.
+
+```ini
+[ConfigBox]
+height=21
+```
 
 ## 명령줄 옵션
 
@@ -86,13 +94,13 @@ tmux에서는 `set -g set-clipboard on`이 필요합니다.
 
 ## 빌드
 
-MinGW(`D:\Tools\mingw64`)가 있으면 `build-local.bat`을 실행합니다. 결과물은 저장소 바깥의 `..\dist\putty.exe`에 놓입니다.
+Visual Studio 2022와 CMake가 있으면 `build-local.bat`을 실행합니다. 결과물은 저장소 바깥의 `..\dist\putty.exe`에 놓입니다. C 런타임을 실행 파일에 넣으므로 Visual C++ 재배포 패키지가 없는 PC에서도 실행됩니다.
 
-Visual Studio 2022로도 빌드됩니다.
+MinGW로도 빌드됩니다.
 
 ```
-cmake -G "Visual Studio 17 2022" -A x64 <이 폴더>
-cmake --build . --config Release --target putty
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-static <이 폴더>
+cmake --build . --target putty
 ```
 
 ## 새 PuTTY 릴리스로 옮길 때

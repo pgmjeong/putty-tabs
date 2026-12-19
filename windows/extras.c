@@ -100,6 +100,34 @@ int ReadParameter(const char *section, const char *name, char *value)
     return value[0] != '\0';
 }
 
+int config_session_lines(void)
+{
+    static int lines = 0;
+    char buf[256];
+    RECT work;
+
+    if (lines)
+        return lines;
+    lines = CONFIG_LINES_STD;
+    if (ReadParameter("ConfigBox", "height", buf) && atoi(buf) > lines)
+        lines = atoi(buf);
+
+    /* No taller than the screen. A list line is 8 dialog units, about 13
+     * pixels at 96 dpi, and the box without the extra lines about 450. */
+    if (lines > CONFIG_LINES_STD &&
+        SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0)) {
+        HDC dc = GetDC(NULL);
+        int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+        int room = MulDiv(work.bottom - work.top, 96, dpi) - 450;
+        int most = CONFIG_LINES_STD + (room > 0 ? room / 13 : 0);
+        if (dc)
+            ReleaseDC(NULL, dc);
+        if (lines > most)
+            lines = most;
+    }
+    return lines;
+}
+
 /* ------------------------------------------------------------------ */
 /* A stored password                                                   */
 /* ------------------------------------------------------------------ */

@@ -42,4 +42,10 @@ int CrashFolder(char *out, int len);
 char *password_protect(const char *plain);
 char *password_unprotect(const char *stored);
 
+/* [ConfigBox] height: how many lines the list of saved sessions shows in the
+ * configuration box. The box grows by as much as the list does. Without the
+ * setting this is CONFIG_LINES_STD, which gives the box its usual size. */
+#define CONFIG_LINES_STD 7
+int config_session_lines(void);
+
 #endif

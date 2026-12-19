@@ -90,6 +90,9 @@
 #define WM_DPICHANGED_AFTERPARENT 0x02E3
 #define WM_GETDPISCALEDSIZE 0x02E4
 #endif
+#ifndef WM_DPICHANGED_AFTERPARENT      /* LOCAL: some headers have only the first */
+#define WM_DPICHANGED_AFTERPARENT 0x02E3
+#endif
 
 /* VK_PACKET, used to send Unicode characters in WM_KEYDOWNs */
 #ifndef VK_PACKET
@@ -135,6 +138,7 @@ DECL_WINDOWS_FUNCTION(static, HMONITOR, MonitorFromPoint, (POINT, DWORD));
 DECL_WINDOWS_FUNCTION(static, HMONITOR, MonitorFromWindow, (HWND, DWORD));
 DECL_WINDOWS_FUNCTION(static, HRESULT, GetDpiForMonitor, (HMONITOR hmonitor, enum MONITOR_DPI_TYPE dpiType, UINT *dpiX, UINT *dpiY));
 DECL_WINDOWS_FUNCTION(static, HRESULT, GetSystemMetricsForDpi, (int nIndex, UINT dpi));
+DECL_WINDOWS_FUNCTION(static, UINT, GetDpiForWindow, (HWND hwnd)); /* LOCAL */
 DECL_WINDOWS_FUNCTION(static, HRESULT, AdjustWindowRectExForDpi, (LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle, UINT dpi));
 
 static UINT wm_mousewheel = WM_MOUSEWHEEL;
@@ -299,10 +303,10 @@ static HWND scrollbar_hwnd  = NULL;
 static int  scrollbar_width = 0;
 static void sbar_forget(void);     /* defined with the cache it clears */
 
-static void init_scrollbar_width(void)
+/* sysw: how wide the system's own scrollbar is */
+static void init_scrollbar_width(int sysw)
 {
     char buffer[256] = "";
-    int sysw = GetSystemMetrics(SM_CXVSCROLL);
     int value;
     scrollbar_width = 0;
     if (!ReadParameter(INIT_SECTION, "ScrollBarWidth", buffer))
@@ -697,7 +701,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         if (!conf_get_bool(wgs->conf, CONF_scrollbar))
             winmode &= ~(WS_VSCROLL);
         /* LOCAL: our own scrollbar control takes the system one's place */
-        init_scrollbar_width();
+        init_scrollbar_width(GetSystemMetrics(SM_CXVSCROLL));
         if (scrollbar_width > 0)
             winmode &= ~(WS_VSCROLL);
         if (conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED ||
@@ -1945,6 +1949,32 @@ static void recompute_window_offset(WinGuiSeat *wgs)
         wgs->offset_height = new_offset_height;
         InvalidateRect(wgs->term_hwnd, NULL, true);
     }
+}
+
+/*
+ * LOCAL tabs: a terminal inside a tab is a child window, and only top level
+ * windows are sent WM_DPICHANGED. So ask what the dpi is now, and if it is
+ * not what the fonts were made for, make them again. Returns true if so; the
+ * caller then has to fit the terminal to the window.
+ */
+static bool tab_follow_dpi(WinGuiSeat *wgs)
+{
+    int dpi;
+
+    if (!TabsChildMode() || !p_GetDpiForWindow || !wgs->dpi_info.cur_dpi.y)
+        return false;
+    dpi = (int)p_GetDpiForWindow(wgs->term_hwnd);
+    if (dpi <= 0 || dpi == wgs->dpi_info.cur_dpi.y)
+        return false;
+
+    wgs->dpi_info.cur_dpi.x = wgs->dpi_info.cur_dpi.y = dpi;
+    if (scrollbar_width > 0 && p_GetSystemMetricsForDpi) {
+        init_scrollbar_width(p_GetSystemMetricsForDpi(SM_CXVSCROLL, dpi));
+        sbar_position(wgs->term_hwnd);
+    }
+    deinit_fonts(wgs);
+    init_fonts(wgs, 0, 0);
+    return true;
 }
 
 static void reset_window(WinGuiSeat *wgs, int reinit)
@@ -3210,6 +3240,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         sys_cursor_update(wgs);
         break;
       case WM_SIZE:
+        tab_follow_dpi(wgs);    /* LOCAL tabs: before anything is measured */
         sbar_position(hwnd);    /* LOCAL: keep our scrollbar on the edge */
         resize_action = conf_get_int(wgs->conf, CONF_resize_action);
         term_notify_minimised(wgs->term, wParam == SIZE_MINIMIZED);
@@ -3307,6 +3338,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             }
         }
         sys_cursor_update(wgs);
+        return 0;
+      case WM_DPICHANGED_AFTERPARENT:
+        /* LOCAL tabs: the tab host has moved to another dpi. Its layout
+         * normally resizes us as well, but not if the size comes out the
+         * same. */
+        if (tab_follow_dpi(wgs)) {
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            if (cr.right > 0 && cr.bottom > 0) {
+                wm_size_resize_term(wgs, MAKELPARAM(cr.right, cr.bottom));
+                recompute_window_offset(wgs);
+            }
+            InvalidateRect(hwnd, NULL, true);
+        }
         return 0;
       case WM_DPICHANGED:
         wgs->dpi_info.cur_dpi.x = LOWORD(wParam);
@@ -4349,6 +4394,7 @@ static void init_winfuncs(void)
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, MonitorFromWindow);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(shcore_module, GetDpiForMonitor);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, GetSystemMetricsForDpi);
+    GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, GetDpiForWindow);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, AdjustWindowRectExForDpi);
 }
 

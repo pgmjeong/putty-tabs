@@ -2403,6 +2403,8 @@ void cmdline_set_stored_password(const char *password);
 /* LOCAL: windows/extras.c */
 char *password_protect(const char *plain);
 char *password_unprotect(const char *stored);
+/* LOCAL: how many lines the saved sessions list shows (windows/extras.c) */
+int config_session_lines(void);
 #endif
 bool cmdline_host_ok(Conf *);
 bool cmdline_verbose(void);

@@ -1918,7 +1918,11 @@ void setup_config_box(struct controlbox *b, bool midsession,
                                 HELPCTX(session_saved),
                                 sessionsaver_handler, P(ssd));
     ssd->listbox->column = 0;
+#ifdef _WIN32
+    ssd->listbox->listbox.height = config_session_lines(); /* LOCAL */
+#else
     ssd->listbox->listbox.height = 7;
+#endif
     if (!midsession) {
         ssd->loadbutton = ctrl_pushbutton(s, "Load", 'l',
                                           HELPCTX(session_saved),
