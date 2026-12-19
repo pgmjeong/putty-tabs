@@ -105,4 +105,4 @@ cmake --build . --target putty
 
 ## 새 PuTTY 릴리스로 옮길 때
 
-`windows/tabs.c`, `windows/tabs.h`, `windows/extras.c`, `windows/extras.h`는 통째로 가져가고, 나머지는 `LOCAL` 주석이 붙은 곳만 다시 넣으면 됩니다(`git diff <원본 커밋>`으로 전부 볼 수 있습니다).
+`windows/tabs.c`, `windows/tabs.h`, `windows/extras.c`, `windows/extras.h`, `windows/filestore.c`, `windows/filestore.h`는 통째로 가져가고, 나머지는 `LOCAL` 주석이 붙은 곳만 다시 넣으면 됩니다(`git diff <원본 커밋>`으로 전부 볼 수 있습니다).
