@@ -1174,6 +1174,14 @@ static void MasterRemoveTab( int index )
     int cur ;
     if( index<0 || index>=g_nTabs ) return ;
     cur = TabCtrl_GetCurSel( g_hTab ) ;
+    /* a session may end while the mouse is holding a tab */
+    if( index==g_dragFrom ) {
+        if( g_dragging ) ReleaseCapture() ;
+        g_dragFrom = -1 ; g_dragging = 0 ; g_closeArmed = -1 ;
+    } else if( index < g_dragFrom ) {
+        g_dragFrom-- ;
+        if( g_closeArmed>=0 ) g_closeArmed-- ;
+    }
     if( g_tabs[index].hProc ) CloseHandle( g_tabs[index].hProc ) ;
     if( g_tabs[index].hIcon ) DestroyIcon( g_tabs[index].hIcon ) ;
     TabCtrl_DeleteItem( g_hTab, index ) ;
@@ -1819,31 +1827,53 @@ static void PaintTabStrip( HWND hwnd, HDC dc )
 /* move a tab, and its entry, to another position in the strip */
 static void MasterMoveTab( int from, int to )
 {
-    TabEntry tmp ;
-    char text[256] = "" ;
-    TCITEMA tce ;
+    int cur = TabCtrl_GetCurSel( g_hTab ) ;
 
     if( from<0 || to<0 || from>=g_nTabs || to>=g_nTabs || from==to ) return ;
 
-    memset( &tce, 0, sizeof(tce) ) ;
-    tce.mask       = TCIF_TEXT ;
-    tce.pszText    = text ;
-    tce.cchTextMax = sizeof(text)-1 ;
-    TabCtrl_GetItem( g_hTab, from, &tce ) ;
+    /* One neighbour at a time, and only the order: no window is hidden or
+       given the focus here, because this runs in the middle of a drag and
+       either could take the mouse capture away. */
+    while( from != to ) {
+        int next = ( from<to ) ? from+1 : from-1 ;
+        char a[256] = "", b[256] = "" ;
+        TCITEMA ta, tb ;
+        TabEntry tmp = g_tabs[from] ;
+        g_tabs[from] = g_tabs[next] ;
+        g_tabs[next] = tmp ;
 
-    tmp = g_tabs[from] ;
-    if( from < to )
-        memmove( g_tabs+from, g_tabs+from+1, (to-from)*sizeof(TabEntry) ) ;
-    else
-        memmove( g_tabs+to+1, g_tabs+to, (from-to)*sizeof(TabEntry) ) ;
-    g_tabs[to] = tmp ;
+        memset( &ta, 0, sizeof(ta) ) ;
+        ta.mask = TCIF_TEXT ; ta.pszText = a ; ta.cchTextMax = sizeof(a)-1 ;
+        memset( &tb, 0, sizeof(tb) ) ;
+        tb.mask = TCIF_TEXT ; tb.pszText = b ; tb.cchTextMax = sizeof(b)-1 ;
+        TabCtrl_GetItem( g_hTab, from, &ta ) ;
+        TabCtrl_GetItem( g_hTab, next, &tb ) ;
+        ta.pszText = a ; tb.pszText = b ;
+        TabCtrl_SetItem( g_hTab, from, &tb ) ;
+        TabCtrl_SetItem( g_hTab, next, &ta ) ;
 
-    TabCtrl_DeleteItem( g_hTab, from ) ;
-    memset( &tce, 0, sizeof(tce) ) ;
-    tce.mask    = TCIF_TEXT ;
-    tce.pszText = text ;
-    TabCtrl_InsertItem( g_hTab, to, &tce ) ;
-    MasterActivate( to ) ;
+        if( cur==from ) cur = next ;
+        else if( cur==next ) cur = from ;
+        from = next ;
+    }
+    TabCtrl_SetCurSel( g_hTab, cur ) ;
+    if( g_tiled ) MasterLayout() ;      /* the grid follows the order */
+    MasterSetTitle( cur ) ;
+    InvalidateRect( g_hTab, NULL, FALSE ) ;
+}
+
+/* Which place in the strip a dragged tab belongs at. Only x counts, so the
+   pointer may wander off the strip, and past either end means that end.
+   Every tab is the same width, so a tab that has just moved is under the
+   pointer again and does not flip back. */
+static int TabDropIndex( HWND hwnd, int x )
+{
+    int i, n = TabCtrl_GetItemCount( hwnd ) ;
+    for( i = 0 ; i < n-1 ; i++ ) {
+        RECT ir ;
+        if( TabCtrl_GetItemRect( hwnd, i, &ir ) && x < ir.right ) return i ;
+    }
+    return n-1 ;
 }
 
 /* subclass of the tab control: close cross, middle click, drag to reorder */
@@ -1926,25 +1956,35 @@ static LRESULT CALLBACK TabSubclassProc( HWND hwnd, UINT message,
         if( !g_dragging &&
             ( abs(pt.x-g_dragStart.x) > GetSystemMetrics(SM_CXDRAG) ||
               abs(pt.y-g_dragStart.y) > GetSystemMetrics(SM_CYDRAG) ) ) {
-            g_dragging  = 1 ;
-            g_closeArmed = -1 ;      /* this is a drag, not a close */
+            int tab = g_dragFrom ;
+            /* a press on the cross has not selected the tab */
+            if( tab!=TabCtrl_GetCurSel(hwnd) ) MasterActivate( tab ) ;
             SetCapture( hwnd ) ;
+            /* set last: losing a capture on the way clears all three */
+            g_dragFrom   = tab ;
+            g_dragging   = 1 ;
+            g_closeArmed = -1 ;      /* this is a drag, not a close */
         }
-        if( g_dragging ) SetCursor( LoadCursor(NULL,IDC_SIZEWE) ) ;
+        if( g_dragging ) {
+            /* the tab itself moves, so the pointer stays a plain arrow */
+            int to = TabDropIndex( hwnd, pt.x ) ;
+            if( to>=0 && to!=g_dragFrom ) {
+                MasterMoveTab( g_dragFrom, to ) ;
+                g_dragFrom = to ;
+                g_hotTab = to ; g_hotClose = 0 ;
+            }
+        }
     }
     if( message==WM_LBUTTONUP && (g_dragFrom>=0 || g_closeArmed>=0) ) {
-        int from = g_dragFrom, drop, wasDragging = g_dragging ;
+        int drop, wasDragging = g_dragging ;
         int armed = g_closeArmed ;
         TC_HITTESTINFO hi ;
         hi.pt.x = (short)LOWORD(lParam) ; hi.pt.y = (short)HIWORD(lParam) ;
         drop = TabCtrl_HitTest( hwnd, &hi ) ;
         g_dragFrom = -1 ; g_dragging = 0 ; g_closeArmed = -1 ;
         if( wasDragging ) {
-            ReleaseCapture() ;
-            if( drop>=0 && drop!=from ) {
-                MasterMoveTab( from, drop ) ;
-                return 0 ;
-            }
+            ReleaseCapture() ;       /* already where it was dragged to */
+            MasterFocusCurrentTab() ;
             return 0 ;
         }
         /* a press on the cross closes only if the release is on it too */

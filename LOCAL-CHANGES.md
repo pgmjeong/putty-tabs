@@ -65,7 +65,7 @@ start "" "%~dp0putty.exe" -tabgroup work -load "세션A"
 start "" "%~dp0putty.exe" -tabgroup work -load "세션B"
 ```
 
-탭 안에서: `Ctrl+Tab` 다음 탭, `Ctrl+Shift+Tab` 이전 탭, `Ctrl+F4` 탭 닫기.
+탭 안에서: `Ctrl+Tab` 다음 탭, `Ctrl+Shift+Tab` 이전 탭, `Ctrl+F4` 탭 닫기. 탭을 마우스로 끌면 끄는 동안 바로 자리가 바뀝니다.
 
 ## 자동 로그인
 
