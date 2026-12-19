@@ -14,6 +14,8 @@ This is PuTTY 0.85 with a few additions for my own convenience.
 | putty.ini | 실행 파일과 같은 폴더의 `putty.ini`에서 아래 옵션을 읽습니다. | `windows/extras.c`, `windows/extras.h` |
 | 스크롤바 너비 | 스크롤바를 시스템 기본보다 좁게 만듭니다. | `windows/window.c` |
 | 자동 로그인 | 세션에 비밀번호를 저장해 두고 첫 비밀번호 질문에 자동으로 답합니다. | `conf.h`, `settings.c`, `cmdline.c`, `config.c` |
+| 기본 글꼴 | 글꼴을 따로 저장하지 않은 세션은 D2Coding 10pt로 뜹니다. D2Coding이 설치되어 있지 않으면 원본처럼 Courier New를 씁니다. | `windows/utils/defaults.c` |
+| 세션 폴더 | 저장된 세션과 서버 호스트 키를 레지스트리 대신 실행 파일 옆의 폴더에 둡니다. | `windows/filestore.c`, `windows/filestore.h`, `windows/storage.c` |
 | 크래시 기록 | 프로그램이 죽으면 `crash` 폴더에 보고서와 덤프를 남깁니다. 탭이 사라진 이유는 `crash\tabs.log`에 적힙니다. | `windows/extras.c` |
 
 ## putty.ini
@@ -38,6 +40,7 @@ ScrollBarWidth=50%
 | `TabTiled` | `yes` / `no`(기본) | 시작할 때 모든 탭을 바둑판으로 한꺼번에 보여 줍니다. 메뉴에서 바꿀 수 있습니다. |
 | `TabIcons` | `terminal`(기본) / `putty` / `no` | 탭 이름 앞의 아이콘. |
 | `TabWindowSize` | `1280x800`, `80%x70%`, `1280x800+40+40`, `max` | 탭 창이 처음 뜰 때의 크기. `%`는 작업 영역 기준. 크기만 쓰면 화면 가운데에 놓습니다. bat 파일 안에서는 `%`를 `%%`로 씁니다. |
+| `savemode` | `dir` | 아래 "세션 폴더"를 씁니다. 없으면 원본처럼 레지스트리를 씁니다. |
 | `ScrollBarWidth` | `8`(픽셀) 또는 `50%` | 스크롤바 너비. 없거나 0이면 시스템 스크롤바 그대로. |
 
 ## 명령줄 옵션
@@ -64,6 +67,16 @@ start "" "%~dp0putty.exe" -tabgroup work -load "세션B"
 - 첫 번째 비밀번호 질문에 한 번만 보냅니다. 서버가 거부하면 평소처럼 직접 입력하라고 묻습니다.
 - 명령줄에 `-pw`를 주면 그쪽이 우선합니다.
 - SSH의 비밀번호 인증에만 동작합니다.
+
+## 세션 폴더
+
+`putty.ini`에 `savemode=dir`이 있으면 `putty.exe`와 같은 폴더 아래를 씁니다. KiTTY의 파일 형식과 같아서 KiTTY에서 쓰던 폴더를 그대로 둘 수 있습니다.
+
+- `Sessions\`: 세션마다 파일 하나. 읽기, 저장, 삭제가 모두 여기서 이루어집니다. 하위 폴더는 읽지 않습니다.
+- `SshHostKeys\`: 확인한 서버의 호스트 키.
+- 이 모드에서는 레지스트리에 저장된 세션과 호스트 키를 보지 않습니다.
+- 세션을 저장해도 KiTTY만 쓰는 항목은 파일에 남겨 둡니다. KiTTY의 `Password`는 암호화 방식이 달라 읽지 않으며, 자동 로그인 비밀번호는 `AutoLoginPassword`에 따로 저장합니다.
+- SSH 인증 기관(CA) 설정, 최근 세션 목록, 난수 파일은 원본과 같은 곳에 있습니다.
 
 ## OSC 52
 

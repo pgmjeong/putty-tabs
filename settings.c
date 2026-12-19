@@ -646,7 +646,8 @@ void save_open_settings(settings_w *sesskey, Conf *conf)
         /* LOCAL: the auto-login password, never in the clear */
         char *stored = password_protect(
             conf_get_str(conf, CONF_autologin_password));
-        write_setting_s(sesskey, "Password", stored ? stored : "");
+        /* not "Password": that is where KiTTY keeps its own */
+        write_setting_s(sesskey, "AutoLoginPassword", stored ? stored : "");
         sfree(stored);
     }
 #endif
@@ -952,7 +953,7 @@ void load_open_settings(settings_r *sesskey, Conf *conf)
 #ifdef _WIN32
     {
         /* LOCAL: the auto-login password */
-        char *stored = gpps_raw(sesskey, "Password", "");
+        char *stored = gpps_raw(sesskey, "AutoLoginPassword", "");
         char *plain = password_unprotect(stored);
         conf_set_str(conf, CONF_autologin_password, plain);
         smemclr(plain, strlen(plain));

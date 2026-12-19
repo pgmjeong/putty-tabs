@@ -41,6 +41,43 @@ static const char *IniPath(void)
     return path[0] ? path : NULL;
 }
 
+/* The profile functions look no further than the first section of a given
+ * name. A file put together by hand, or handed down from KiTTY, can well have
+ * [KiTTY] twice, so look through the whole of it for what they missed. */
+static void ScanIni(const char *ini, const char *name, char *value)
+{
+    char line[1024];
+    bool ours = false;
+    FILE *fp = fopen(ini, "r");
+
+    if (!fp)
+        return;
+    while (!value[0] && fgets(line, sizeof(line), fp)) {
+        char *p = line + strspn(line, " \t"), *eq;
+        size_t len;
+        if (*p == '[') {
+            ours = !strnicmp(p, "[KiTTY]", 7) || !strnicmp(p, "[PuTTY]", 7);
+            continue;
+        }
+        if (!ours || *p == ';' || !(eq = strchr(p, '=')))
+            continue;
+        len = eq - p;
+        while (len > 0 && (p[len-1] == ' ' || p[len-1] == '\t'))
+            len--;
+        if (len != strlen(name) || strnicmp(p, name, len))
+            continue;
+        eq += 1 + strspn(eq + 1, " \t");
+        len = strcspn(eq, "\r\n");
+        while (len > 0 && (eq[len-1] == ' ' || eq[len-1] == '\t'))
+            len--;
+        if (len > 255)
+            len = 255;
+        memcpy(value, eq, len);
+        value[len] = '\0';
+    }
+    fclose(fp);
+}
+
 int ReadParameter(const char *section, const char *name, char *value)
 {
     const char *ini = IniPath();
@@ -57,6 +94,8 @@ int ReadParameter(const char *section, const char *name, char *value)
             other = "KiTTY";
         if (other)
             GetPrivateProfileStringA(other, name, "", value, 256, ini);
+        if (other && !value[0])
+            ScanIni(ini, name, value);
     }
     return value[0] != '\0';
 }

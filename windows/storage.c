@@ -9,6 +9,7 @@
 #include <assert.h>
 #include "putty.h"
 #include "storage.h"
+#include "filestore.h"                 /* LOCAL: savemode=dir */
 
 #include <shlobj.h>
 #ifndef CSIDL_APPDATA
@@ -30,6 +31,7 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
 
 struct settings_w {
     HKEY sesskey;
+    filestore *file;                   /* LOCAL: used instead, if not NULL */
 };
 
 settings_w *open_settings_w(const char *sessionname, char **errmsg)
@@ -38,6 +40,16 @@ settings_w *open_settings_w(const char *sessionname, char **errmsg)
 
     if (!sessionname || !*sessionname)
         sessionname = "Default Settings";
+
+    if (filestore_enabled()) {         /* LOCAL */
+        filestore *file = filestore_open(sessionname, true, errmsg);
+        if (!file)
+            return NULL;
+        settings_w *handle = snew(settings_w);
+        handle->sesskey = NULL;
+        handle->file = file;
+        return handle;
+    }
 
     strbuf *sb = strbuf_new();
     escape_registry_key(sessionname, sb);
@@ -53,35 +65,63 @@ settings_w *open_settings_w(const char *sessionname, char **errmsg)
 
     settings_w *handle = snew(settings_w);
     handle->sesskey = sesskey;
+    handle->file = NULL;
     return handle;
 }
 
 void write_setting_s(settings_w *handle, const char *key, const char *value)
 {
-    if (handle)
+    if (handle && handle->file)        /* LOCAL */
+        filestore_set(handle->file, key, value);
+    else if (handle)
         put_reg_sz(handle->sesskey, key, value);
 }
 
 void write_setting_i(settings_w *handle, const char *key, int value)
 {
-    if (handle)
+    if (handle && handle->file) {      /* LOCAL */
+        char buf[32];
+        sprintf(buf, "%d", value);
+        filestore_set(handle->file, key, buf);
+    } else if (handle)
         put_reg_dword(handle->sesskey, key, value);
 }
 
 void close_settings_w(settings_w *handle)
 {
+    if (handle->file) {                /* LOCAL */
+        char *err = filestore_save(handle->file);
+        if (err) {
+            nonfatal("%s", err);
+            sfree(err);
+        }
+        filestore_free(handle->file);
+        sfree(handle);
+        return;
+    }
     close_regkey(handle->sesskey);
     sfree(handle);
 }
 
 struct settings_r {
     HKEY sesskey;
+    filestore *file;                   /* LOCAL: used instead, if not NULL */
 };
 
 settings_r *open_settings_r(const char *sessionname)
 {
     if (!sessionname || !*sessionname)
         sessionname = "Default Settings";
+
+    if (filestore_enabled()) {         /* LOCAL */
+        filestore *file = filestore_open(sessionname, false, NULL);
+        if (!file)
+            return NULL;
+        settings_r *handle = snew(settings_r);
+        handle->sesskey = NULL;
+        handle->file = file;
+        return handle;
+    }
 
     strbuf *sb = strbuf_new();
     escape_registry_key(sessionname, sb);
@@ -93,6 +133,7 @@ settings_r *open_settings_r(const char *sessionname)
 
     settings_r *handle = snew(settings_r);
     handle->sesskey = sesskey;
+    handle->file = NULL;
     return handle;
 }
 
@@ -100,12 +141,25 @@ char *read_setting_s(settings_r *handle, const char *key)
 {
     if (!handle)
         return NULL;
+    if (handle->file)                  /* LOCAL */
+        return filestore_get(handle->file, key);
     return get_reg_sz(handle->sesskey, key);
 }
 
 int read_setting_i(settings_r *handle, const char *key, int defvalue)
 {
     DWORD val;
+    if (handle && handle->file) {      /* LOCAL */
+        char *str = filestore_get(handle->file, key), *end;
+        int ret = defvalue;
+        if (str && *str) {
+            long n = strtol(str, &end, 10);
+            if (!*end)
+                ret = (int)n;
+        }
+        sfree(str);
+        return ret;
+    }
     if (!handle || !get_reg_dword(handle->sesskey, key, &val))
         return defvalue;
     else
@@ -204,7 +258,10 @@ void write_setting_filename(settings_w *handle,
 
 void close_settings_r(settings_r *handle)
 {
-    if (handle) {
+    if (handle && handle->file) {      /* LOCAL */
+        filestore_free(handle->file);
+        sfree(handle);
+    } else if (handle) {
         close_regkey(handle->sesskey);
         sfree(handle);
     }
@@ -212,6 +269,12 @@ void close_settings_r(settings_r *handle)
 
 void del_settings(const char *sessionname)
 {
+    if (filestore_enabled()) {         /* LOCAL */
+        filestore_delete(sessionname);
+        remove_session_from_jumplist(sessionname);
+        return;
+    }
+
     HKEY rkey = open_regkey_rw(HKEY_CURRENT_USER, puttystr);
     if (!rkey)
         return;
@@ -229,10 +292,22 @@ void del_settings(const char *sessionname)
 struct settings_e {
     HKEY key;
     int i;
+    filestore_enum *files;             /* LOCAL: used instead, if not NULL */
 };
 
 settings_e *enum_settings_start(void)
 {
+    if (filestore_enabled()) {         /* LOCAL */
+        filestore_enum *files = filestore_enum_start();
+        if (!files)
+            return NULL;
+        settings_e *e = snew(settings_e);
+        e->key = NULL;
+        e->i = 0;
+        e->files = files;
+        return e;
+    }
+
     HKEY key = open_regkey_ro(HKEY_CURRENT_USER, puttystr);
     if (!key)
         return NULL;
@@ -241,6 +316,7 @@ settings_e *enum_settings_start(void)
     if (e) {
         e->key = key;
         e->i = 0;
+        e->files = NULL;
     }
 
     return e;
@@ -248,6 +324,9 @@ settings_e *enum_settings_start(void)
 
 bool enum_settings_next(settings_e *e, strbuf *sb)
 {
+    if (e->files)                      /* LOCAL */
+        return filestore_enum_next(e->files, sb);
+
     char *name = enum_regkey(e->key, e->i);
     if (!name)
         return false;
@@ -260,6 +339,12 @@ bool enum_settings_next(settings_e *e, strbuf *sb)
 
 void enum_settings_finish(settings_e *e)
 {
+    if (e->files) {                    /* LOCAL */
+        filestore_enum_finish(e->files);
+        sfree(e);
+        return;
+    }
+
     close_regkey(e->key);
     sfree(e);
 }
@@ -279,6 +364,14 @@ int check_stored_host_key(const char *hostname, int port,
      */
     strbuf *regname = strbuf_new();
     hostkey_regname(regname, hostname, port, keytype);
+
+    if (filestore_enabled()) {         /* LOCAL */
+        char *stored = filestore_get_hostkey(regname->s);
+        int ret = !stored ? 1 : strcmp(stored, key) ? 2 : 0;
+        sfree(stored);
+        strbuf_free(regname);
+        return ret;
+    }
 
     HKEY rkey = open_regkey_ro(HKEY_CURRENT_USER,
                                PUTTY_REG_POS "\\SshHostKeys");
@@ -378,6 +471,16 @@ void store_host_key(Seat *seat, const char *hostname, int port,
 {
     strbuf *regname = strbuf_new();
     hostkey_regname(regname, hostname, port, keytype);
+
+    if (filestore_enabled()) {         /* LOCAL */
+        char *err = filestore_put_hostkey(regname->s, key);
+        if (err) {
+            nonfatal("%s", err);
+            sfree(err);
+        }
+        strbuf_free(regname);
+        return;
+    }
 
     HKEY rkey = create_regkey(HKEY_CURRENT_USER,
                               PUTTY_REG_POS "\\SshHostKeys");
