@@ -1662,6 +1662,7 @@ static void term_copy_stuff_from_conf(Terminal *term)
     term->no_dbackspace = conf_get_bool(term->conf, CONF_no_dbackspace);
     term->no_mouse_rep = conf_get_bool(term->conf, CONF_no_mouse_rep);
     term->no_remote_charset = conf_get_bool(term->conf, CONF_no_remote_charset);
+    term->no_osc52 = conf_get_bool(term->conf, CONF_no_osc52);
     term->no_remote_resize = conf_get_bool(term->conf, CONF_no_remote_resize);
     term->no_remote_wintitle = conf_get_bool(term->conf, CONF_no_remote_wintitle);
     term->no_remote_clearscroll = conf_get_bool(term->conf, CONF_no_remote_clearscroll);
@@ -3189,6 +3190,92 @@ static void toggle_mode(Terminal *term, int mode, int query, bool state)
  * Process an OSC or similar sequence, with a whole embedded string,
  * like setting the window title or icon name.
  */
+/*
+ * LOCAL: OSC 52 ; <selection> ; <base64 text>
+ *
+ * Put the decoded text, which is UTF-8, on the system clipboard. The
+ * selection parameter (c, p, s, a digit, or nothing at all) is accepted
+ * and ignored: there is one clipboard to write to. A "?" in place of the
+ * text asks for the clipboard's contents back and is not answered - that
+ * would let anything that can print to the terminal read whatever the
+ * user last copied.
+ */
+static void term_osc52_set_clipboard(Terminal *term)
+{
+    const char *data = strchr(term->osc_string, ';');
+    strbuf *raw;
+    wchar_t *wtext;
+    int *attrs;
+    truecolour *colours;
+    size_t wlen = 0, wsize, i;
+    BinarySource src[1];
+
+    if (!data)
+        return;
+    data++;
+    if (!*data || !strcmp(data, "?"))
+        return;
+    /* a string that filled the buffer was cut short: half a clipboard
+       is worse than none */
+    if (term->osc_strlen >= OSC_STR_MAX)
+        return;
+
+    raw = base64_decode_sb(ptrlen_from_asciz(data));
+    if (raw->len == 0) {
+        strbuf_free(raw);
+        return;
+    }
+
+    /* each byte gives at most one character, a character at most two
+       UTF-16 units, and a newline at most sel_nl_sz of them */
+    wsize = raw->len * 2 + sel_nl_sz + 2;
+    wtext = snewn(wsize, wchar_t);
+
+    BinarySource_BARE_INIT(src, raw->u, raw->len);
+    while (get_avail(src)) {
+        wchar_t buf[2];
+        DecodeUTF8Failure err;
+        size_t n = decode_utf8_to_wchar(src, buf, &err);
+        if (n == 1 && buf[0] == L'\n') {
+            /* line ends the way this platform's clipboard has them,
+               whether the sender wrote LF or CR LF */
+            if (wlen > 0 && wtext[wlen-1] == L'\r')
+                wlen--;
+            for (i = 0; i < sel_nl_sz; i++)
+                wtext[wlen++] = sel_nl[i];
+            continue;
+        }
+        if (n == 1 && buf[0] == 0)
+            continue;                  /* would end the text early */
+        for (i = 0; i < n; i++)
+            wtext[wlen++] = buf[i];
+    }
+    strbuf_free(raw);
+
+#if SELECTION_NUL_TERMINATED
+    wtext[wlen++] = 0;
+#endif
+
+    if (wlen > 0) {
+        attrs = snewn(wlen, int);
+        colours = snewn(wlen, truecolour);
+        memset(attrs, 0, wlen * sizeof(int));
+        for (i = 0; i < wlen; i++)
+            colours[i] = term->basic_erase_char.truecolour;
+        win_clip_write(term->win,
+#ifdef _WIN32
+                       CLIP_SYSTEM,
+#else
+                       CLIP_CLIPBOARD,
+#endif
+                       wtext, attrs, colours, (int)wlen, false);
+        sfree(attrs);
+        sfree(colours);
+    }
+    smemclr(wtext, wsize * sizeof(wchar_t));
+    sfree(wtext);
+}
+
 static void do_osc(Terminal *term)
 {
     switch (term->osc_type) {
@@ -3221,6 +3308,10 @@ static void do_osc(Terminal *term)
                 term->win_title_pending = true;
                 term_schedule_update(term);
             }
+            break;
+          case 52:                     /* LOCAL: set the clipboard */
+            if (!term->no_osc52)
+                term_osc52_set_clipboard(term);
             break;
           case 4:
             if (term->ldisc && !strcmp(term->osc_string, "?")) {

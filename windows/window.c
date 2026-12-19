@@ -21,6 +21,8 @@
 #include "security-api.h"
 #include "win-gui-seat.h"
 #include "tree234.h"
+#include "extras.h"
+#include "tabs.h"
 
 #ifdef NO_MULTIMON
 #include <multimon.h>
@@ -279,6 +281,128 @@ static const SeatVtable win_seat_vt = {
     .get_cursor_position = win_seat_get_cursor_position,
 };
 
+/*
+ * LOCAL: a scrollbar of our own width.
+ *
+ * A window scrollbar (WS_VSCROLL) is always SM_CXVSCROLL wide and nothing
+ * can change that for one window. To get a narrower one we drop WS_VSCROLL
+ * and put a scrollbar *control* in the client area instead, reserving our
+ * own width for it. [KiTTY] ScrollBarWidth in putty.ini says how many
+ * pixels; absent or 0 keeps the system scrollbar and every code path
+ * below then behaves exactly as PuTTY's own.
+ *
+ * One terminal window per process, so this is file scope rather than a
+ * field of WinGuiSeat.
+ */
+#define IDC_TERM_SCROLLBAR 0x5B01
+static HWND scrollbar_hwnd  = NULL;
+static int  scrollbar_width = 0;
+static void sbar_forget(void);     /* defined with the cache it clears */
+
+static void init_scrollbar_width(void)
+{
+    char buffer[256] = "";
+    int sysw = GetSystemMetrics(SM_CXVSCROLL);
+    int value;
+    scrollbar_width = 0;
+    if (!ReadParameter(INIT_SECTION, "ScrollBarWidth", buffer))
+        return;
+    value = atoi(buffer);
+    if (value <= 0)
+        return;
+    /* "50%" is half of whatever the system scrollbar happens to be, which
+       is what you want when the display is scaled; a bare number is a
+       count of pixels. */
+    if (strchr(buffer, '%') != NULL) {
+        if (sysw <= 0)
+            return;
+        if (value > 100)
+            value = 100;
+        value = (sysw * value) / 100;
+    }
+    if (value < 4)
+        value = 4;
+    if (sysw > 0 && value > sysw)
+        value = sysw;
+    scrollbar_width = value;
+}
+
+/* how much of the client area our own scrollbar is sitting on */
+static int sbar_reserve(void)
+{
+    return (scrollbar_hwnd && IsWindowVisible(scrollbar_hwnd))
+           ? scrollbar_width : 0;
+}
+
+static void sbar_show(bool visible)
+{
+    if (scrollbar_hwnd)
+        ShowWindow(scrollbar_hwnd, visible ? SW_SHOW : SW_HIDE);
+    sbar_forget();
+}
+
+static void sbar_position(HWND term_hwnd)
+{
+    RECT cr;
+    if (!scrollbar_hwnd || !term_hwnd)
+        return;
+    GetClientRect(term_hwnd, &cr);
+    MoveWindow(scrollbar_hwnd, cr.right - scrollbar_width, 0,
+               scrollbar_width, cr.bottom, TRUE);
+    sbar_forget();
+}
+
+/* Apply a "should there be a scrollbar" decision: to the window style when
+   it is the system's, to our control when it is ours. Returns the style. */
+static LONG_PTR sbar_apply_style(LONG_PTR style, bool visible)
+{
+    sbar_forget();     /* the bar it goes to may be a different one */
+    if (scrollbar_width > 0) {
+        sbar_show(visible);
+        return style & ~(LONG_PTR)WS_VSCROLL;
+    }
+    return visible ? (style | WS_VSCROLL) : (style & ~(LONG_PTR)WS_VSCROLL);
+}
+
+/* The terminal asks for a scrollbar update on every screen update. Under
+   tmux - especially with the screen split into panes, where something is
+   moving almost all the time - that comes to better than twenty times a
+   second, and nearly all of those updates carry exactly the values the
+   bar already has. Setting a scrollbar control's info repaints it, so the
+   bar sat there shimmering for nothing. Remember what was last sent and
+   say nothing when nothing has moved. */
+static int sbar_last_max = -1, sbar_last_pos = -1, sbar_last_page = -1;
+
+/* after anything that can leave the bar showing something else: the
+   control being swapped for the window's own, shown, hidden, moved, or
+   dragged by hand */
+static void sbar_forget(void)
+{
+    sbar_last_max = sbar_last_pos = sbar_last_page = -1;
+}
+
+static void sbar_set_info(HWND term_hwnd, SCROLLINFO *si, bool redraw)
+{
+    if (redraw && si->nMax == sbar_last_max &&
+        si->nPos == sbar_last_pos &&
+        (int)si->nPage == sbar_last_page)
+        return;
+    sbar_last_max  = si->nMax;
+    sbar_last_pos  = si->nPos;
+    sbar_last_page = (int)si->nPage;
+    if (scrollbar_hwnd)
+        SetScrollInfo(scrollbar_hwnd, SB_CTL, si, redraw);
+    else if (term_hwnd)
+        SetScrollInfo(term_hwnd, SB_VERT, si, redraw);
+}
+
+static int sbar_get_info(HWND hwnd, SCROLLINFO *si)
+{
+    if (scrollbar_hwnd)
+        return GetScrollInfo(scrollbar_hwnd, SB_CTL, si);
+    return GetScrollInfo(hwnd, SB_VERT, si);
+}
+
 static void start_backend(WinGuiSeat *wgs)
 {
     const struct BackendVtable *vt;
@@ -286,6 +410,11 @@ static void start_backend(WinGuiSeat *wgs)
     int i;
 
     wgs->cmdline_get_passwd_state = cmdline_get_passwd_input_state_new;
+
+    /* LOCAL: the password kept with the saved session, if any, answers
+       the first password prompt of this connection */
+    cmdline_set_stored_password(
+        conf_get_str(wgs->conf, CONF_autologin_password));
 
     vt = backend_vt_from_conf(wgs->conf);
 
@@ -457,6 +586,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     init_common_controls();
 
+    /* LOCAL: first, so that anything that faults from here on says so in
+       writing */
+    InstallCrashReport();
+
+    /* LOCAL tabs: detect -tabmaster / -kittyembed and blank them out of
+       the command line; the tab host never gets as far as a terminal */
+    TabsInit();
+    TabsParseCmdline(cmdline);
+    if (TabsMasterMode())
+        return TabMasterWinMain(inst, show);
+
     /* Set Explicit App User Model Id so that jump lists don't cause
        PuTTY to hang on to removable media. */
 
@@ -556,6 +696,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         if (!conf_get_bool(wgs->conf, CONF_scrollbar))
             winmode &= ~(WS_VSCROLL);
+        /* LOCAL: our own scrollbar control takes the system one's place */
+        init_scrollbar_width();
+        if (scrollbar_width > 0)
+            winmode &= ~(WS_VSCROLL);
         if (conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED ||
             resize_forbidden)
             winmode &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
@@ -605,6 +749,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     }
 
     SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
+
+    /* LOCAL: the scrollbar control, when a width was asked for */
+    if (scrollbar_width > 0) {
+        scrollbar_hwnd = CreateWindowExA(
+            0, "SCROLLBAR", NULL,
+            WS_CHILD | SBS_VERT |
+            (conf_get_bool(wgs->conf, CONF_scrollbar) ? WS_VISIBLE : 0),
+            0, 0, 0, 0, wgs->term_hwnd,
+            (HMENU)(INT_PTR)IDC_TERM_SCROLLBAR, inst, NULL);
+        sbar_position(wgs->term_hwnd);
+    }
 
     /*
      * Initialise the fonts, simultaneously correcting the guesses
@@ -720,7 +875,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         si.nMax = wgs->term->rows - 1;
         si.nPage = wgs->term->rows;
         si.nPos = 0;
-        SetScrollInfo(wgs->term_hwnd, SB_VERT, &si, false);
+        sbar_set_info(wgs->term_hwnd, &si, false);
     }
 
     /*
@@ -794,10 +949,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     /*
      * Finally show the window!
      */
-    ShowWindow(wgs->term_hwnd, show);
-    SetForegroundWindow(wgs->term_hwnd);
+    if (TabsChildMode()) {
+        /* LOCAL tabs: embed into the tab host instead of showing as a top
+           level window. And no SetForegroundWindow() either: which tab is
+           in front is the host's decision. Several sessions starting at
+           once would otherwise each snatch the foreground in turn, and
+           every snatch selects that session's tab. */
+        TabsEmbedMyself(wgs->term_hwnd);
+    } else {
+        ShowWindow(wgs->term_hwnd, show);
+        SetForegroundWindow(wgs->term_hwnd);
+    }
 
-    term_set_focus(wgs->term, GetForegroundWindow() == wgs->term_hwnd);
+    /* not GetForegroundWindow(): inside a tab that is the host window */
+    term_set_focus(wgs->term, TabsTerminalHasFocus(wgs->term_hwnd));
     UpdateWindow(wgs->term_hwnd);
 
     gui_terminal_ready(wgs->term_hwnd, &wgs->seat, wgs->backend);
@@ -829,7 +994,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         } else {
             timeout = INFINITE;
             /* The messages seem unreliable; especially if we're being tricky */
-            term_set_focus(wgs->term, GetForegroundWindow() == wgs->term_hwnd);
+            /* (LOCAL: not GetForegroundWindow(), which inside a tab is
+               the host) */
+            term_set_focus(wgs->term, TabsTerminalHasFocus(wgs->term_hwnd));
         }
 
         HandleWaitList *hwl = get_handle_wait_list();
@@ -1764,6 +1931,7 @@ static void recompute_window_offset(WinGuiSeat *wgs)
 {
     RECT cr;
     GetClientRect(wgs->term_hwnd, &cr);
+    cr.right -= sbar_reserve();  /* LOCAL: our scrollbar is in the client */
 
     int win_width  = cr.right - cr.left;
     int win_height = cr.bottom - cr.top;
@@ -1794,6 +1962,11 @@ static void reset_window(WinGuiSeat *wgs, int reinit)
     /* Current window sizes ... */
     GetWindowRect(wgs->term_hwnd, &wr);
     GetClientRect(wgs->term_hwnd, &cr);
+    /* LOCAL: taking our own scrollbar off the client rect here is enough
+       for the whole function: extra_width is derived from (window -
+       client), so it picks the reserve up again wherever a window size is
+       computed. */
+    cr.right -= sbar_reserve();
 
     win_width  = cr.right - cr.left;
     win_height = cr.bottom - cr.top;
@@ -1870,8 +2043,9 @@ static void reset_window(WinGuiSeat *wgs, int reinit)
         rect.left = rect.top = 0;
         rect.right = (wgs->font_width * wgs->term->cols);
         if (conf_get_bool(wgs->conf, CONF_scrollbar))
-            rect.right += p_GetSystemMetricsForDpi(SM_CXVSCROLL,
-                                                   wgs->dpi_info.cur_dpi.x);
+            rect.right += scrollbar_width ? scrollbar_width :
+                p_GetSystemMetricsForDpi(SM_CXVSCROLL,
+                                         wgs->dpi_info.cur_dpi.x);
         rect.bottom = (wgs->font_height * wgs->term->rows);
         p_AdjustWindowRectExForDpi(
             &rect, GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE),
@@ -2169,7 +2343,7 @@ static void wm_size_resize_term(WinGuiSeat *wgs, LPARAM lParam)
     int height = HIWORD(lParam);
     int border_size = conf_get_int(wgs->conf, CONF_window_border);
 
-    int w = (width - border_size*2) / wgs->font_width;
+    int w = (width - border_size*2 - sbar_reserve()) / wgs->font_width;
     int h = (height - border_size*2) / wgs->font_height;
 
     if (w < 1) w = 1;
@@ -2334,10 +2508,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             si.dwFlags = 0;
             si.cbReserved2 = 0;
             si.lpReserved2 = NULL;
-            CreateProcess(b, cl, NULL, NULL, inherit_handles,
-                          NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
+            /* LOCAL tabs: from inside a tab, ask the host to open the
+               new session as another tab */
+            if (!(TabsChildMode() &&
+                  TabsRequestNewTab(cl, inherit_handles ? wgs->conf : NULL))) {
+                CreateProcess(b, cl, NULL, NULL, inherit_handles,
+                              NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
 
             if (filemap)
                 CloseHandle(filemap);
@@ -2462,12 +2641,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     nexflag &= ~(WS_EX_CLIENTEDGE);
 
                 nflg = flag;
-                if (conf_get_bool(wgs->conf, is_full_screen(wgs) ?
-                                  CONF_scrollbar_in_fullscreen :
-                                  CONF_scrollbar))
-                    nflg |= WS_VSCROLL;
-                else
-                    nflg &= ~WS_VSCROLL;
+                nflg = sbar_apply_style(
+                    nflg, conf_get_bool(wgs->conf, is_full_screen(wgs) ?
+                                        CONF_scrollbar_in_fullscreen :
+                                        CONF_scrollbar));
 
                 if (resize_action == RESIZE_DISABLED ||
                     is_full_screen(wgs))
@@ -2479,6 +2656,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     nflg &= ~WS_MAXIMIZEBOX;
                 else
                     nflg |= WS_MAXIMIZEBOX;
+
+                /* LOCAL tabs: no window furniture inside a tab */
+                nflg = TabsMaskChildStyle(nflg);
 
                 if (nflg != flag || nexflag != exflag) {
                     if (nflg != flag)
@@ -2610,6 +2790,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_LBUTTONUP:
       case WM_MBUTTONUP:
       case WM_RBUTTONUP:
+        /* LOCAL tabs: as a top level window PuTTY got the focus from the
+           window manager, but a pane inside the tab host is a child
+           window and nothing focuses it on a click. Do it here, which
+           also tells the host to select this pane's tab (WM_SETFOCUS). */
+        if (TabsChildMode() && GetFocus() != hwnd &&
+            (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
+             message == WM_RBUTTONDOWN))
+            SetFocus(hwnd);
         if (message == WM_RBUTTONDOWN &&
             ((wParam & MK_CONTROL) ||
              (conf_get_int(wgs->conf, CONF_mouse_is_xterm) == MOUSE_WINDOWS))) {
@@ -2886,6 +3074,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         winselgui_response(message, wParam, lParam);
         return 0;
       case WM_SETFOCUS:
+        /* LOCAL tabs: clicking a pane selects its tab, not only the strip */
+        if (TabsChildMode())
+            TabsSelectMyTab();
         term_set_focus(wgs->term, true);
         CreateCaret(hwnd, wgs->caretbm, wgs->font_width, wgs->font_height);
         ShowCaret(hwnd);
@@ -3019,6 +3210,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         sys_cursor_update(wgs);
         break;
       case WM_SIZE:
+        sbar_position(hwnd);    /* LOCAL: keep our scrollbar on the edge */
         resize_action = conf_get_int(wgs->conf, CONF_resize_action);
         term_notify_minimised(wgs->term, wParam == SIZE_MINIMIZED);
         {
@@ -3123,6 +3315,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         reset_window(wgs, 3);
         return 0;
       case WM_VSCROLL:
+        /* LOCAL: the thumb is wherever it was dragged to, which is not
+           necessarily what was last sent: let the next update say so */
+        sbar_forget();
         switch (LOWORD(wParam)) {
           case SB_BOTTOM:
             term_scroll(wgs->term, -1, 0);
@@ -3152,14 +3347,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
 
             si.cbSize = sizeof(si);
             si.fMask = SIF_TRACKPOS;
-            if (GetScrollInfo(hwnd, SB_VERT, &si) == 0)
+            if (sbar_get_info(hwnd, &si) == 0)
                 si.nTrackPos = HIWORD(wParam);
             term_scroll(wgs->term, 1, si.nTrackPos);
             break;
           }
         }
 
-        if (wgs->in_scrollbar_loop) {
+        if (wgs->in_scrollbar_loop ||
+            (scrollbar_hwnd && (HWND)lParam == scrollbar_hwnd)) {
             /*
              * Allow window updates to happen during interactive
              * scroll.
@@ -3234,6 +3430,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
          * number noise.
          */
         noise_ultralight(NOISE_SOURCE_KEY, lParam);
+
+        /* LOCAL tabs: Ctrl+F4 closes this tab, Ctrl+Tab and
+           Ctrl+Shift+Tab go to the next and the previous one */
+        if (TabsChildMode() && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (wParam == VK_F4) {
+                if (message == WM_KEYDOWN)
+                    TabsCloseMyTab();
+                return 0;
+            }
+            if (wParam == VK_TAB) {
+                if (message == WM_KEYDOWN)
+                    TabsSendSwitch((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : +1);
+                return 0;
+            }
+        }
 
         /*
          * We don't do TranslateMessage since it disassociates the
@@ -4866,7 +5078,7 @@ static void wintw_set_scrollbar(TermWin *tw, int total, int start, int page)
     si.nPage = page;
     si.nPos = start;
     if (wgs->term_hwnd)
-        SetScrollInfo(wgs->term_hwnd, SB_VERT, &si, true);
+        sbar_set_info(wgs->term_hwnd, &si, true);
 }
 
 static bool wintw_setup_draw_ctx(TermWin *tw)
@@ -5383,7 +5595,18 @@ static void wintw_clip_write(
     if (!must_deselect)
         SendMessage(wgs->term_hwnd, WM_IGNORE_CLIP, true, 0);
 
-    if (OpenClipboard(wgs->term_hwnd)) {
+    /* LOCAL: the clipboard is often held for a moment by whatever watches
+       it (the clipboard history, a remote desktop client), most of all
+       right after it has changed. One refusal used to mean the copy was
+       silently lost, so ask again for up to a fifth of a second. */
+    bool opened = false;
+    for (int attempt = 0; attempt < 20 && !opened; attempt++) {
+        opened = OpenClipboard(wgs->term_hwnd);
+        if (!opened)
+            Sleep(10);
+    }
+
+    if (opened) {
         EmptyClipboard();
         SetClipboardData(CF_UNICODETEXT, clipdata);
         SetClipboardData(CF_TEXT, clipdata2);
@@ -5819,10 +6042,8 @@ static void make_full_screen(WinGuiSeat *wgs)
     /* Remove the window furniture. */
     style = GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE);
     style &= ~(WS_CAPTION | WS_BORDER | WS_THICKFRAME);
-    if (conf_get_bool(wgs->conf, CONF_scrollbar_in_fullscreen))
-        style |= WS_VSCROLL;
-    else
-        style &= ~WS_VSCROLL;
+    style = sbar_apply_style(
+        style, conf_get_bool(wgs->conf, CONF_scrollbar_in_fullscreen));
     SetWindowLongPtr(wgs->term_hwnd, GWL_STYLE, style);
 
     /* Resize ourselves to exactly cover the nearest monitor. */
@@ -5857,10 +6078,10 @@ static void clear_full_screen(WinGuiSeat *wgs)
         style &= ~WS_THICKFRAME;
     else
         style |= WS_THICKFRAME;
-    if (conf_get_bool(wgs->conf, CONF_scrollbar))
-        style |= WS_VSCROLL;
-    else
-        style &= ~WS_VSCROLL;
+    style = sbar_apply_style(style, conf_get_bool(wgs->conf, CONF_scrollbar));
+    /* LOCAL tabs: clear_full_screen() runs on every SIZE_RESTORED, which
+       would give the embedded terminal its caption back */
+    style = TabsMaskChildStyle(style);
     if (style != oldstyle) {
         SetWindowLongPtr(wgs->term_hwnd, GWL_STYLE, style);
         SetWindowPos(wgs->term_hwnd, NULL, 0, 0, 0, 0,

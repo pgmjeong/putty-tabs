@@ -20,3 +20,8 @@ SeatPromptResult cmdline_get_passwd_input(
 {
     return SPR_INCOMPLETE;
 }
+
+/* LOCAL: nothing to remember where there is no command line handling */
+void cmdline_set_stored_password(const char *password)
+{
+}

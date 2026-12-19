@@ -2386,14 +2386,24 @@ void printer_finish_job(printer_job *);
  * defined differently in various places and required _by_
  * cmdline.c).
  */
-struct cmdline_get_passwd_input_state { bool tried; };
-#define CMDLINE_GET_PASSWD_INPUT_STATE_INIT { .tried = false }
+struct cmdline_get_passwd_input_state { bool tried; bool tried_stored; };
+#define CMDLINE_GET_PASSWD_INPUT_STATE_INIT \
+    { .tried = false, .tried_stored = false }
 extern const cmdline_get_passwd_input_state cmdline_get_passwd_input_state_new;
 int cmdline_process_param(CmdlineArg *, CmdlineArg *, int, Conf *);
 void cmdline_run_saved(Conf *);
 void cmdline_cleanup(void);
 SeatPromptResult cmdline_get_passwd_input(
     prompts_t *p, cmdline_get_passwd_input_state *state, bool restartable);
+/* LOCAL: the password a saved session carries. Offered once, to the first
+ * password prompt, when no -pw was given; if the server turns it down the
+ * user is simply asked, as if there had been none. */
+void cmdline_set_stored_password(const char *password);
+#ifdef _WIN32
+/* LOCAL: windows/extras.c */
+char *password_protect(const char *plain);
+char *password_unprotect(const char *stored);
+#endif
 bool cmdline_host_ok(Conf *);
 bool cmdline_verbose(void);
 bool cmdline_loaded_session(void);

@@ -2194,6 +2194,10 @@ void setup_config_box(struct controlbox *b, bool midsession,
     ctrl_checkbox(s, "Disable remote-controlled character set configuration",
                   'r', HELPCTX(features_charset), conf_checkbox_handler,
                   I(CONF_no_remote_charset));
+    /* LOCAL */
+    ctrl_checkbox(s, "Disable remote-controlled clipboard writing (OSC 52)",
+                  NO_SHORTCUT, HELPCTX(features_charset),
+                  conf_checkbox_handler, I(CONF_no_osc52));
     ctrl_checkbox(s, "Disable Arabic text shaping",
                   'l', HELPCTX(features_arabicshaping), conf_checkbox_handler,
                   I(CONF_no_arabicshaping));
@@ -2532,6 +2536,12 @@ void setup_config_box(struct controlbox *b, bool midsession,
             ctrl_editbox(s, "Auto-login username", 'u', 50,
                          HELPCTX(connection_username),
                          conf_editbox_handler, I(CONF_username), ED_STR);
+            /* LOCAL: a password to answer the first password prompt */
+            c = ctrl_editbox(s, "Auto-login password", NO_SHORTCUT, 50,
+                             HELPCTX(connection_username),
+                             conf_editbox_handler,
+                             I(CONF_autologin_password), ED_STR);
+            c->editbox.password = true;
             {
                 /* We assume the local username is sufficiently stable
                  * to include on the dialog box. */

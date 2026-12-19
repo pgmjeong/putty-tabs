@@ -458,6 +458,26 @@ CONF_OPTION(username_from_env,
     DEFAULT_BOOL(false),
     SAVE_KEYWORD("UserNameFromEnvironment"),
 )
+/*
+ * LOCAL: the password that answers the first password prompt of a
+ * session, so that a saved session can log in without being asked.
+ * Held here as it is typed; written to the session store through
+ * password_protect() by custom code in settings.c.
+ */
+CONF_OPTION(autologin_password,
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    LOAD_CUSTOM, SAVE_CUSTOM,
+)
+/*
+ * LOCAL: the saved session this configuration was last loaded from, for
+ * a tab to be labelled with. Not part of the session itself.
+ */
+CONF_OPTION(sessionname,
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    NOT_SAVED,
+)
 CONF_OPTION(localusername,
     VALUE_TYPE(STR),
     DEFAULT_STR(""),
@@ -593,6 +613,16 @@ CONF_OPTION(no_dbackspace, /* disable destructive backspace */
     VALUE_TYPE(BOOL),
     DEFAULT_BOOL(false),
     SAVE_KEYWORD("NoDBackspace"),
+)
+/*
+ * LOCAL: OSC 52. The server may put text on the local clipboard, which is
+ * how a copy made inside tmux or vim reaches Windows. Never the other way
+ * round: a request to read the clipboard is ignored.
+ */
+CONF_OPTION(no_osc52, /* disable remote clipboard writing */
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    SAVE_KEYWORD("NoOSC52Clipboard"),
 )
 CONF_OPTION(no_remote_charset, /* disable remote charset config */
     VALUE_TYPE(BOOL),

@@ -1,5 +1,6 @@
 #include "putty.h"
 #include "storage.h"
+#include "tabs.h"
 
 extern bool sesslist_demo_mode;
 extern Filename *dialog_box_demo_screenshot_filename;
@@ -54,6 +55,18 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
             CmdlineArg *arg = arglist->args[arglistpos++];
             CmdlineArg *nextarg = arglist->args[arglistpos];
             const char *p = cmdline_arg_to_str(arg);
+            /* LOCAL tabs: our own switches were dealt with by
+               TabsParseCmdline() before anything else ran. This list
+               comes fresh from the process command line, so they are
+               still in it and have to be stepped over. */
+            {
+                int skip = TabsOwnSwitch(p);
+                if (skip) {
+                    if (skip == 2 && nextarg)
+                        arglistpos++;
+                    continue;
+                }
+            }
             int ret = cmdline_process_param(arg, nextarg, 1, conf);
             if (ret == -2) {
                 cmdline_error("option \"%s\" requires an argument", p);
@@ -149,7 +162,18 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
         if (!(special_launchable_argument || cmdline_host_ok(conf))) {
             if (!do_config(conf))
                 cleanup_exit(0);
+            /* LOCAL tabs: a session started from the configuration box
+               has no command line to pass on, so the live configuration
+               is handed to the tab host instead */
+            if (TabsForwardConfAsSession(conf))
+                cleanup_exit(0);
         }
+        /* LOCAL tabs: if a tab host is running (or can be started), let
+           it open this session in a new tab instead of a window here */
+        if (TabsForwardToMasterIfRequired(cmdline, conf))
+            cleanup_exit(0);
+        /* LOCAL tabs: turn off what misbehaves inside a tab */
+        TabsFixupChildConf(conf);
     }
 
     prepare_session(conf);

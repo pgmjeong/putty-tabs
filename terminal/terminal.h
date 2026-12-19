@@ -189,7 +189,9 @@ struct terminal_tag {
 #define ANSI(x,y)       ((x)+((y)*256))
 #define ANSI_QUE(x)     ANSI(x,1)
 
-#define OSC_STR_MAX 2048
+/* LOCAL: was 2048, which is plenty for a window title and nowhere near
+ * enough for a clipboard's worth of base64 (OSC 52). */
+#define OSC_STR_MAX 1048576
     OscType osc_type;
     int osc_strlen;
     char osc_string[OSC_STR_MAX + 1];
@@ -336,6 +338,7 @@ struct terminal_tag {
     bool no_dbackspace;
     bool no_mouse_rep;
     bool no_remote_charset;
+    bool no_osc52;                     /* LOCAL */
     bool no_remote_resize;
     bool no_remote_wintitle;
     bool no_remote_clearscroll;

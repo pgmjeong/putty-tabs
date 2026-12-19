@@ -1,0 +1,87 @@
+# 이 저장소에 대하여
+
+PuTTY 0.85 릴리스 소스를 제가 쓰기 편하게 수정한 개인용 버전입니다.
+This is PuTTY 0.85 with a few additions for my own convenience.
+
+원본과 다른 곳은 소스에서 `LOCAL` 이라는 주석으로 찾을 수 있습니다.
+
+## 추가한 기능
+
+| 기능 | 설명 | 주로 고친 파일 |
+|---|---|---|
+| 탭 | 세션 여러 개를 한 창의 탭으로 엽니다. 세션마다 프로세스는 따로이고, 터미널 창만 탭 창 안에 넣습니다. | `windows/tabs.c`, `windows/tabs.h`, `windows/window.c`, `windows/putty.c` |
+| OSC 52 | 서버(tmux, vim 등)에서 복사한 내용을 Windows 클립보드로 받습니다. 클립보드를 읽어 가는 요청에는 응답하지 않습니다. | `terminal/terminal.c`, `terminal/terminal.h` |
+| putty.ini | 실행 파일과 같은 폴더의 `putty.ini`에서 아래 옵션을 읽습니다. | `windows/extras.c`, `windows/extras.h` |
+| 스크롤바 너비 | 스크롤바를 시스템 기본보다 좁게 만듭니다. | `windows/window.c` |
+| 자동 로그인 | 세션에 비밀번호를 저장해 두고 첫 비밀번호 질문에 자동으로 답합니다. | `conf.h`, `settings.c`, `cmdline.c`, `config.c` |
+| 크래시 기록 | 프로그램이 죽으면 `crash` 폴더에 보고서와 덤프를 남깁니다. 탭이 사라진 이유는 `crash\tabs.log`에 적힙니다. | `windows/extras.c` |
+
+## putty.ini
+
+`putty.exe`와 같은 폴더에 둡니다. 구역 이름은 `[KiTTY]`와 `[PuTTY]` 둘 다 읽습니다.
+파일은 ANSI(CP949) 또는 영문만으로 저장하세요. UTF-8 BOM이 붙으면 첫 줄을 읽지 못합니다.
+
+```ini
+[KiTTY]
+TabSupport=cmdline
+TabTitleBar=yes
+TabTiled=yes
+TabIcons=terminal
+TabWindowSize=80%x70%
+ScrollBarWidth=50%
+```
+
+| 키 | 값 | 뜻 |
+|---|---|---|
+| `TabSupport` | `no`(기본) / `yes` / `cmdline` | `yes`: 모든 세션을 탭으로. `cmdline`: 바로가기나 bat처럼 명령줄로 세션을 지정했을 때만 탭으로, 설정 창에서 Open 하면 따로 창으로. |
+| `TabTitleBar` | `yes` / `no`(기본) | 탭을 창 제목 표시줄에 넣습니다. |
+| `TabTiled` | `yes` / `no`(기본) | 시작할 때 모든 탭을 바둑판으로 한꺼번에 보여 줍니다. 메뉴에서 바꿀 수 있습니다. |
+| `TabIcons` | `terminal`(기본) / `putty` / `no` | 탭 이름 앞의 아이콘. |
+| `TabWindowSize` | `1280x800`, `80%x70%`, `1280x800+40+40`, `max` | 탭 창이 처음 뜰 때의 크기. `%`는 작업 영역 기준. 크기만 쓰면 화면 가운데에 놓습니다. bat 파일 안에서는 `%`를 `%%`로 씁니다. |
+| `ScrollBarWidth` | `8`(픽셀) 또는 `50%` | 스크롤바 너비. 없거나 0이면 시스템 스크롤바 그대로. |
+
+## 명령줄 옵션
+
+| 옵션 | 뜻 |
+|---|---|
+| `-tabgroup 이름` | 같은 이름끼리 한 탭 창에 모입니다. 이름이 다르면 창도 따로 생깁니다. |
+| `-tabsize 크기` | 이번에 새로 뜨는 탭 창의 크기. `putty.ini`의 `TabWindowSize`보다 우선합니다. |
+
+예:
+
+```bat
+start "" "%~dp0putty.exe" -tabgroup work -load "세션A"
+start "" "%~dp0putty.exe" -tabgroup work -load "세션B"
+```
+
+탭 안에서: `Ctrl+Tab` 다음 탭, `Ctrl+Shift+Tab` 이전 탭, `Ctrl+F4` 탭 닫기.
+
+## 자동 로그인
+
+설정 창의 **Connection → Data → Auto-login password**에 비밀번호를 넣고 세션을 저장합니다.
+
+- 저장할 때 Windows DPAPI로 암호화합니다. 같은 PC의 같은 Windows 계정에서만 풀립니다. 다른 PC로 세션을 옮기면 비밀번호는 다시 입력해야 합니다.
+- 첫 번째 비밀번호 질문에 한 번만 보냅니다. 서버가 거부하면 평소처럼 직접 입력하라고 묻습니다.
+- 명령줄에 `-pw`를 주면 그쪽이 우선합니다.
+- SSH의 비밀번호 인증에만 동작합니다.
+
+## OSC 52
+
+기본으로 켜져 있습니다. 끄려면 설정 창의 **Terminal → Features → Disable remote-controlled clipboard writing (OSC 52)**를 체크합니다.
+
+tmux에서는 `set -g set-clipboard on`이 필요합니다.
+
+## 빌드
+
+MinGW(`D:\Tools\mingw64`)가 있으면 `build-local.bat`을 실행합니다. 결과물은 저장소 바깥의 `..\dist\putty.exe`에 놓입니다.
+
+Visual Studio 2022로도 빌드됩니다.
+
+```
+cmake -G "Visual Studio 17 2022" -A x64 <이 폴더>
+cmake --build . --config Release --target putty
+```
+
+## 새 PuTTY 릴리스로 옮길 때
+
+`windows/tabs.c`, `windows/tabs.h`, `windows/extras.c`, `windows/extras.h`는 통째로 가져가고, 나머지는 `LOCAL` 주석이 붙은 곳만 다시 넣으면 됩니다(`git diff <원본 커밋>`으로 전부 볼 수 있습니다).

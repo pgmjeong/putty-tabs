@@ -54,9 +54,25 @@ static void cmdline_save_param(CmdlineArg *p, CmdlineArg *value, int pri)
 
 static char *cmdline_password = NULL;
 
+/* LOCAL: the password kept with the saved session */
+static char *stored_password = NULL;
+
+void cmdline_set_stored_password(const char *password)
+{
+    if (stored_password) {
+        smemclr(stored_password, strlen(stored_password));
+        sfree(stored_password);
+        stored_password = NULL;
+    }
+    if (password && *password)
+        stored_password = dupstr(password);
+}
+
 void cmdline_cleanup(void)
 {
     int pri;
+
+    cmdline_set_stored_password(NULL);
 
     if (cmdline_password) {
         smemclr(cmdline_password, strlen(cmdline_password));
@@ -110,8 +126,21 @@ SeatPromptResult cmdline_get_passwd_input(
      * after trying once, so that even if we free cmdline_password
      * below, we'll still remember that we _used_ to have one.)
      */
-    if (!cmdline_password)
+    if (!cmdline_password) {
+        /*
+         * LOCAL: no -pw, but the saved session may carry a password.
+         * It gets one try. A second prompt means the server did not
+         * take it, and then the user is asked as usual rather than the
+         * session being abandoned - a stale stored password should not
+         * lock anybody out of typing the right one.
+         */
+        if (stored_password && !state->tried_stored) {
+            prompt_set_result(p->prompts[0], stored_password);
+            state->tried_stored = true;
+            return SPR_OK;
+        }
         return SPR_INCOMPLETE;
+    }
 
     prompt_set_result(p->prompts[0], cmdline_password);
     state->tried = true;

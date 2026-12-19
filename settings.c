@@ -641,6 +641,15 @@ void save_open_settings(settings_w *sesskey, Conf *conf)
 #ifndef NO_GSSAPI
     write_setting_b(sesskey, "AuthGSSAPI", conf_get_bool(conf, CONF_try_gssapi_auth));
     write_setting_b(sesskey, "AuthGSSAPIKEX", conf_get_bool(conf, CONF_try_gssapi_kex));
+#ifdef _WIN32
+    {
+        /* LOCAL: the auto-login password, never in the clear */
+        char *stored = password_protect(
+            conf_get_str(conf, CONF_autologin_password));
+        write_setting_s(sesskey, "Password", stored ? stored : "");
+        sfree(stored);
+    }
+#endif
     wprefs(sesskey, "GSSLibs", gsslibkeywords, ngsslibs, conf, CONF_ssh_gsslist);
     write_setting_filename(sesskey, "GSSCustom", conf_get_filename(conf, CONF_ssh_gss_custom));
 #endif
@@ -701,6 +710,9 @@ bool load_settings(const char *section, Conf *conf)
 
     if (exists && conf_launchable(conf))
         add_session_to_jumplist(section);
+
+    /* LOCAL: remember which saved session this is, for a tab's label */
+    conf_set_str(conf, CONF_sessionname, (exists && section) ? section : "");
 
     return exists;
 }
@@ -937,6 +949,19 @@ void load_open_settings(settings_r *sesskey, Conf *conf)
     gppi(sesskey, "GssapiRekey", GSS_DEF_REKEY_MINS, conf, CONF_gssapirekey);
     gppb(sesskey, "AuthGSSAPI", true, conf, CONF_try_gssapi_auth);
     gppb(sesskey, "AuthGSSAPIKEX", true, conf, CONF_try_gssapi_kex);
+#ifdef _WIN32
+    {
+        /* LOCAL: the auto-login password */
+        char *stored = gpps_raw(sesskey, "Password", "");
+        char *plain = password_unprotect(stored);
+        conf_set_str(conf, CONF_autologin_password, plain);
+        smemclr(plain, strlen(plain));
+        sfree(plain);
+        sfree(stored);
+    }
+#else
+    conf_set_str(conf, CONF_autologin_password, "");
+#endif
     gprefs(sesskey, "GSSLibs", "\0",
            gsslibkeywords, ngsslibs, conf, CONF_ssh_gsslist);
     gppfile(sesskey, "GSSCustom", conf, CONF_ssh_gss_custom);
