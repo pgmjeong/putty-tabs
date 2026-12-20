@@ -12,10 +12,12 @@
  * Activation: [KiTTY] TabSupport=yes in kitty.ini (or registry).
  * When enabled, any launch of kitty.exe that opens a session directly
  * (e.g. "kitty -load MySession", "kitty user@host", or the Open button of
- * the configuration box) is forwarded to the tab master which re-spawns it
- * embedded in a new tab. The master also has a "+" button (saved sessions
- * menu), Ctrl+Tab switching, middle/right click close and routes
- * "Duplicate Session" from the tabs into new tabs.
+ * the configuration box) is forwarded to a tab master which re-spawns it
+ * embedded in a new tab. Each launch gets a master of its own, unless
+ * -tabgroup names one to share or TabSupport=single keeps just one. The
+ * master also has a "+" button (saved sessions menu), Ctrl+Tab switching,
+ * middle/right click close and routes "Duplicate Session" from the tabs
+ * into new tabs.
  *
  * Internal command line switches (added by the master, stripped at startup):
  *   -tabmaster            this instance becomes the tab host window

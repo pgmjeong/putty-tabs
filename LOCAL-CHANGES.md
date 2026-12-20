@@ -36,7 +36,7 @@ ScrollBarWidth=50%
 
 | 키 | 값 | 뜻 |
 |---|---|---|
-| `TabSupport` | `no`(기본) / `yes` / `cmdline` | `yes`: 모든 세션을 탭으로. `cmdline`: 바로가기나 bat처럼 명령줄로 세션을 지정했을 때만 탭으로, 설정 창에서 Open 하면 따로 창으로. |
+| `TabSupport` | `no`(기본) / `yes` / `single` / `cmdline` | `yes`: 세션을 열 때마다 새 탭 창을 띄웁니다. 그 창의 `+` 버튼으로 연 세션은 같은 창의 탭이 됩니다. 여러 세션을 처음부터 한 창에 모으려면 `-tabgroup`을 씁니다. `single`: 모든 세션을 한 창에 모읍니다. `cmdline`: 바로가기나 bat처럼 명령줄로 세션을 지정했을 때만 탭으로, 설정 창에서 Open 하면 따로 창으로. |
 | `TabTitleBar` | `yes` / `no`(기본) | 탭을 창 제목 표시줄에 넣습니다. |
 | `TabTiled` | `yes` / `no`(기본) | 시작할 때 모든 탭을 바둑판으로 한꺼번에 보여 줍니다. 메뉴에서 바꿀 수 있습니다. |
 | `TabIcons` | `terminal`(기본) / `putty` / `no` | 탭 이름 앞의 아이콘. |

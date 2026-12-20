@@ -76,6 +76,9 @@ static DWORD g_lastSpawnTick = 0 ;
 /* -tabgroup <name>: which tab host this process belongs to. Empty is the
    unnamed host every existing shortcut still uses. */
 static char  g_group[64] = "" ;
+/* -tabown <id>: internal. Marks a host made for one launch only, under a
+   window class nobody else will look for; see HostForLaunch(). */
+static char  g_own[32] = "" ;
 /* -tabsize <spec>: the size the host window is to come up at, for the
    process that ends up starting it. Empty means [KiTTY] TabWindowSize
    decides, and if that is missing too, the built in default. */
@@ -142,13 +145,17 @@ static char *TrimOption( char *v )
     return v ;
 }
 
-/* What [KiTTY] TabSupport asks for. TABS_POLICY_CMDLINE is the "only when
+/* What [KiTTY] TabSupport asks for. TABS_POLICY_ALL gives every session a
+   tab window of its own, which further tabs join from its "+" button or
+   by naming the same -tabgroup. TABS_POLICY_SINGLE collects everything
+   in one window instead. TABS_POLICY_CMDLINE is the "only when
    a session was named on the command line" setting: a shortcut or a batch
    file joins the tab host, while starting the program on its own and
    pressing Open in the configuration box gives a window of its own. */
 #define TABS_POLICY_OFF      0
 #define TABS_POLICY_ALL      1
 #define TABS_POLICY_CMDLINE  2
+#define TABS_POLICY_SINGLE   3
 
 static int TabsPolicy(void)
 {
@@ -160,6 +167,8 @@ static int TabsPolicy(void)
         if( !stricmp(v,"cmdline") || !stricmp(v,"command") ||
             !stricmp(v,"args")    || !stricmp(v,"load") )
             g_tabsEnabled = TABS_POLICY_CMDLINE ;
+        else if( !stricmp(v,"single") )
+            g_tabsEnabled = TABS_POLICY_SINGLE ;
         else if( !stricmp(v,"yes") || !stricmp(v,"true") ||
                  !stricmp(v,"on")  || !strcmp(v,"1") )
             g_tabsEnabled = TABS_POLICY_ALL ;
@@ -320,7 +329,9 @@ static int TabsWindowSize( int *w, int *h, int *x, int *y, int *maxed )
 static const char *MasterClassName(void)
 {
     static char cls[160] ;
-    if( g_group[0] )
+    if( g_own[0] )          /* '#' cannot occur in a group name */
+        snprintf( cls, sizeof(cls), "%s.#%s", TAB_MASTER_CLASS, g_own ) ;
+    else if( g_group[0] )
         snprintf( cls, sizeof(cls), "%s.%s", TAB_MASTER_CLASS, g_group ) ;
     else
         strcpy( cls, TAB_MASTER_CLASS ) ;
@@ -411,6 +422,20 @@ void TabsParseCmdline(char *cmdline)
             toklen = (int)(q - p) ;
         }
         BlankToken( p, toklen ) ;
+    }
+
+    /* -tabown <id>, always written by HostForLaunch() */
+    while( ( p = FindToken( cmdline, "-tabown" ) ) != NULL ) {
+        char *q = p + 7 ;
+        size_t n = 0 ;
+        while( *q==' ' ) q++ ;
+        while( *q && *q!=' ' ) {
+            if( n+1 < sizeof(g_own) &&
+                ( isalnum((unsigned char)*q) || *q=='-' ) ) g_own[n++] = *q ;
+            q++ ;
+        }
+        g_own[n] = '\0' ;
+        BlankToken( p, (int)(q - p) ) ;
     }
 
     /* -tabmaster */
@@ -2571,7 +2596,7 @@ static HWND LaunchAndWaitMaster(void)
     {   /* one lock per group, so groups do not wait on each other */
         char lockname[128] ;
         snprintf( lockname, sizeof(lockname), "KiTTY.Tab.MasterLaunch.%s",
-                  g_group[0] ? g_group : "-" ) ;
+                  g_own[0] ? g_own : g_group[0] ? g_group : "-" ) ;
         lock = CreateMutexA( NULL, FALSE, lockname ) ;
     }
     if( lock ) WaitForSingleObject( lock, 15000 ) ;
@@ -2585,6 +2610,11 @@ static HWND LaunchAndWaitMaster(void)
         if( g_group[0] ) {
             char t[96] ;
             snprintf( t, sizeof(t), " -tabgroup %s", g_group ) ;
+            strncat( cmd, t, sizeof(cmd)-strlen(cmd)-1 ) ;
+        }
+        if( g_own[0] ) {
+            char t[48] ;
+            snprintf( t, sizeof(t), " -tabown %s", g_own ) ;
             strncat( cmd, t, sizeof(cmd)-strlen(cmd)-1 ) ;
         }
         /* the window is the new process's to make, so the size goes with it */
@@ -2608,6 +2638,23 @@ static HWND LaunchAndWaitMaster(void)
 
     if( lock ) { ReleaseMutex( lock ) ; CloseHandle( lock ) ; }
     return master ;
+}
+
+/* The host a newly launched session goes to. With TabSupport=yes and no
+   -tabgroup that is always a new one, so only the "+" button and the menus
+   of a window add tabs to it. The id has to stay unique for as long as the
+   host lives, which is longer than this process: hence the time as well. */
+static HWND HostForLaunch(void)
+{
+    HWND master ;
+    if( TabsPolicy()==TABS_POLICY_ALL && !g_group[0] ) {
+        snprintf( g_own, sizeof(g_own), "%lx-%lx",
+                  (unsigned long)GetCurrentProcessId(),
+                  (unsigned long)GetTickCount() ) ;
+        return LaunchAndWaitMaster() ;
+    }
+    master = FindTabMaster() ;
+    return master ? master : LaunchAndWaitMaster() ;
 }
 
 int TabMasterWinMain( HINSTANCE inst, int show )
@@ -2690,8 +2737,7 @@ int TabsForwardToMasterIfRequired( const char *cmdline, Conf *conf )
     /* only when the command line opens a session right away */
     if( !conf_launchable((Conf*)conf) ) return 0 ;
 
-    master = FindTabMaster() ;
-    if( !master ) master = LaunchAndWaitMaster() ;
+    master = HostForLaunch() ;
     if( !master ) return 0 ;   /* can't do: start normally */
 
     {
@@ -2715,7 +2761,8 @@ int TabsForwardConfAsSession( Conf *conf )
     if( g_tabsMode != TABS_MODE_NONE ) return 0 ;
     /* The configuration box is exactly the case TabSupport=cmdline keeps
        out of the tab host. */
-    if( TabsPolicy() != TABS_POLICY_ALL ) return 0 ;
+    if( TabsPolicy() == TABS_POLICY_OFF ||
+        TabsPolicy() == TABS_POLICY_CMDLINE ) return 0 ;
     if( getenv("KITTY_TABS_DEBUG") ) {
         FILE * fp = fopen( "kitty_tabs.log", "a" ) ;
         if( fp ){ fprintf(fp,"[proc %lu] GUI forward try: launchable=%d\n",
@@ -2746,8 +2793,7 @@ int TabsForwardConfAsSession( Conf *conf )
     sprintf( args, "&%p:%u", filemap, (unsigned)serbuf->len ) ;
     strbuf_free( serbuf ) ;
 
-    master = FindTabMaster() ;
-    if( !master ) master = LaunchAndWaitMaster() ;
+    master = HostForLaunch() ;
     if( !master ) {
         if( filemap && filemap!=INVALID_HANDLE_VALUE ) CloseHandle(filemap) ;
         return 0 ;
@@ -2949,6 +2995,7 @@ int TabsOwnSwitch( const char *arg )
     if( arg==NULL ) return 0 ;
     if( !strcmp( arg, "-tabmaster" ) ) return 1 ;
     if( !strcmp( arg, "-kittyembed" ) || !strcmp( arg, "-tabgroup" ) ||
-        !strcmp( arg, "-tabsize" )    || !strcmp( arg, "-tabname" ) ) return 2 ;
+        !strcmp( arg, "-tabsize" )    || !strcmp( arg, "-tabname" ) ||
+        !strcmp( arg, "-tabown" ) ) return 2 ;
     return 0 ;
 }
