@@ -17,7 +17,7 @@ This is PuTTY 0.85 with a few additions for my own convenience.
 | 기본 글꼴 | 글꼴을 따로 저장하지 않은 세션은 D2Coding 10pt로 뜹니다. D2Coding이 설치되어 있지 않으면 원본처럼 Courier New를 씁니다. | `windows/utils/defaults.c` |
 | 세션 폴더 | 저장된 세션과 서버 호스트 키를 레지스트리 대신 실행 파일 옆의 폴더에 둡니다. | `windows/filestore.c`, `windows/filestore.h`, `windows/storage.c` |
 | 설정 창 크기 | 저장된 세션 목록의 줄 수를 정하고, 설정 창도 그만큼 키웁니다. | `config.c`, `windows/dialog.c`, `windows/extras.c` |
-| 크래시 기록 | 프로그램이 죽으면 `crash` 폴더에 보고서와 덤프를 남깁니다. 탭이 사라진 이유는 `crash\tabs.log`에 적힙니다. | `windows/extras.c` |
+| 크래시 기록 | 프로그램이 죽으면 `crash` 폴더에 보고서와 덤프를 남깁니다. 세션이 비정상으로 끝나 탭이 사라지면 그 이유를 `crash\tabs.log`에 적습니다. 정상 종료는 적지 않습니다. | `windows/extras.c` |
 
 ## putty.ini
 
@@ -66,6 +66,13 @@ start "" "%~dp0putty.exe" -tabgroup work -load "세션B"
 ```
 
 탭 안에서: `Ctrl+Tab` 다음 탭, `Ctrl+Shift+Tab` 이전 탭, `Ctrl+F4` 탭 닫기. 탭을 마우스로 끌면 끄는 동안 바로 자리가 바뀝니다.
+
+탭을 다른 창으로 옮길 수도 있습니다. 접속은 끊기지 않습니다.
+
+- 다른 PuTTY 창의 탭 줄에 놓으면 그 창의 탭이 됩니다. 들어갈 자리가 색 막대로 표시됩니다.
+- 그 밖의 곳에 놓으면 새 창으로 떨어져 나옵니다. 탭이 하나뿐인 창에서는 아무 일도 없습니다.
+- 마지막 탭을 다른 창에 넘긴 창은 저절로 닫힙니다.
+- 같은 `putty.exe`로 연 창끼리만 됩니다.
 
 ## 자동 로그인
 

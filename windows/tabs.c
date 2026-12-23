@@ -39,6 +39,8 @@
 static UINT RM_NEW_TAB   = 0 ;   /* WM_COPYDATA payload: args for kitty.exe   */
 static UINT RM_EMBED     = 0 ;   /* wParam=pid  lParam=hwnd of term window    */
 static UINT RM_SWITCH    = 0 ;   /* wParam=pid  lParam=one of TABS_SWITCH_*  */
+static UINT RM_ADOPT     = 0 ;   /* WM_COPYDATA payload: a TabParcel          */
+static UINT RM_HOVER     = 0 ;   /* wParam=1 over, 0 gone  lParam=screen x,y  */
 static UINT RM_ICON      = 0 ;   /* WM_COPYDATA payload: this tab's icon      */
 
 /* lParam values accepted by RM_SWITCH. The direct-index form is biased so
@@ -55,6 +57,7 @@ static UINT RM_ICON      = 0 ;   /* WM_COPYDATA payload: this tab's icon      */
 /* ------------------------------------------------------------------ */
 static int   g_tabsMode       = TABS_MODE_NONE ;
 static HWND  g_masterHwnd     = NULL ;       /* child mode */
+static HWND  g_selfHwnd       = NULL ;       /* child mode: our terminal */
 static int   g_tabsEnabled    = -1 ;         /* ini cache  */
 
 /* master only */
@@ -94,6 +97,10 @@ static int   g_closeArmed = -1 ;    /* cross pressed on this tab, not yet
                                        closed: the release decides      */
 static int   g_dragging  = 0 ;
 static POINT g_dragStart ;
+static HWND  g_dropHost  = NULL ;   /* host whose strip the drag is over */
+static int   g_hoverPos  = -1 ;     /* a tab of another host is held over
+                                       ours, and would go in here       */
+static DWORD g_hoverTick = 0 ;
 
 typedef struct {
     DWORD  pid ;
@@ -109,7 +116,25 @@ typedef struct {
     char   icon[MAX_PATH+8] ;
     HICON  hIcon ;          /* ... loaded at hIconSz, ours to destroy  */
     int    hIconSz ;
+    DWORD  awaited ;        /* tick at which another host promised us this
+                               tab; 0 once its window is here           */
 } TabEntry ;
+
+/* A tab on its way from one host to another */
+typedef struct {
+    DWORD     pid ;
+    ULONGLONG hwnd ;
+    int       x ;           /* screen position it was dropped at        */
+    char      label[128] ;
+    char      args[2048] ;
+    char      icon[MAX_PATH+8] ;
+} TabParcel ;
+
+/* The tab we gave away, until its window has really left ours */
+static TabEntry g_leaving ;
+static DWORD    g_leavingTick = 0 ;     /* 0: none on its way */
+#define LEAVE_TIMER     2
+#define HANDOVER_MS  5000
 
 static TabEntry g_tabs[MAX_TABS] ;
 static int      g_nTabs = 0 ;
@@ -123,6 +148,8 @@ void TabsInit(void)
     RM_EMBED   = RegisterWindowMessageA( "KiTTY.Tab.Embed" ) ;
     RM_SWITCH  = RegisterWindowMessageA( "KiTTY.Tab.Switch" ) ;
     RM_ICON    = RegisterWindowMessageA( "KiTTY.Tab.Icon" ) ;
+    RM_ADOPT   = RegisterWindowMessageA( "KiTTY.Tab.Adopt" ) ;
+    RM_HOVER   = RegisterWindowMessageA( "KiTTY.Tab.Hover" ) ;
 }
 
 int TabsMode(void)      { return g_tabsMode ; }
@@ -1149,14 +1176,17 @@ static void MasterFocusCurrentTab(void)
 /* A tab that goes away on its own leaves no trace: the session is simply
    not there any more, with nothing on screen to say why. One line in the
    same folder the crash reports go to says which it was, how long it had
-   been open, and what became of the process - a clean exit, an exit code,
-   or a window that stopped existing while the process carried on. */
+   been open, and what became of the process - an exit code, or a window
+   that stopped existing while the process carried on. A session that
+   finished cleanly is not written down: closing a tab or logging out is
+   no news, and a log full of it hides the lines worth reading. */
 static void MasterNoteTabGone( int index, const char *why, DWORD code )
 {
     char folder[MAX_PATH], path[MAX_PATH+32] ;
     SYSTEMTIME st ;
     FILE *fp ;
     if( index<0 || index>=g_nTabs ) return ;
+    if( code==0 ) return ;
     if( !CrashFolder( folder, sizeof(folder) ) ) return ;
     snprintf( path, sizeof(path), "%s\\tabs.log", folder ) ;
     fp = fopen( path, "a" ) ;
@@ -1409,6 +1439,7 @@ static void MasterEmbed( DWORD pid, HWND hwndChild )
         g_nTabs++ ;
     }
     g_tabs[i].hwnd = hwndChild ;
+    g_tabs[i].awaited = 0 ;
 
     /* turn the top level window into a child window */
     style = GetWindowLongPtr( hwndChild, GWL_STYLE ) ;
@@ -1509,6 +1540,15 @@ static void MasterPoll(void)
         int dead = FALSE ;
         DWORD ec = STILL_ACTIVE ;
         const char *why = NULL ;
+        /* promised by another host and never delivered, or taken over by
+           one: no longer ours, and nothing happened to the session */
+        if( ( !g_tabs[i].hwnd && g_tabs[i].awaited &&
+              GetTickCount()-g_tabs[i].awaited > HANDOVER_MS ) ||
+            ( g_tabs[i].hwnd && IsWindow(g_tabs[i].hwnd) &&
+              GetAncestor( g_tabs[i].hwnd, GA_PARENT )!=g_hMaster ) ) {
+            MasterRemoveTab( i ) ;
+            continue ;
+        }
         if( g_tabs[i].hProc ) {
             if( GetExitCodeProcess( g_tabs[i].hProc, &ec ) )
                 if( ec != STILL_ACTIVE ) {
@@ -1564,6 +1604,11 @@ static void MasterPoll(void)
             }
         }
     }
+    if( g_hoverPos>=0 && GetTickCount()-g_hoverTick > 3000 ) {
+        g_hoverPos = -1 ;       /* whoever was dragging is gone */
+        InvalidateRect( g_hTab, NULL, FALSE ) ;
+    }
+    if( g_leavingTick ) return ;
     if( g_nTabs==0 && (GetTickCount()-g_lastSpawnTick)>5000 )
         DestroyWindow( g_hMaster ) ;
     else if( g_nTabs )
@@ -1846,6 +1891,22 @@ static void PaintTabStrip( HWND hwnd, HDC dc )
         di.rcItem    = ir ;
         DrawTabItem( &di ) ;
     }
+    /* a tab from another window is being held over this strip */
+    if( g_hoverPos>=0 ) {
+        RECT m = rc ;
+        HBRUSH mark = CreateSolidBrush( GetSysColor(COLOR_HIGHLIGHT) ) ;
+        RECT ir ;
+        m.left = 0 ;        /* asked for, as the strip may be scrolled */
+        if( g_hoverPos<n && TabCtrl_GetItemRect( hwnd, g_hoverPos, &ir ) )
+            m.left = ir.left ;
+        else if( n>0 && TabCtrl_GetItemRect( hwnd, n-1, &ir ) )
+            m.left = ir.right ;
+        if( m.left < 0 ) m.left = 0 ;
+        if( m.left > rc.right - Scale(3) ) m.left = rc.right - Scale(3) ;
+        m.right = m.left + Scale(3) ;
+        FillRect( dc, &m, mark ) ;
+        DeleteObject( mark ) ;
+    }
     SelectObject( dc, oldfont ) ;
 }
 
@@ -1901,7 +1962,284 @@ static int TabDropIndex( HWND hwnd, int x )
     return n-1 ;
 }
 
-/* subclass of the tab control: close cross, middle click, drag to reorder */
+/* ------------------------------------------------------------------ */
+/* Moving a tab to another window                                      */
+/*                                                                     */
+/* The session is a process of its own and only its window is in here,  */
+/* so moving it is a change of parent and the connection never notices. */
+/* The order matters. The other host first agrees to have it (RM_ADOPT) */
+/* and lists it; then we drop it from our list and tell the other host  */
+/* to take the window, with the message a new session announces itself  */
+/* with (RM_EMBED). Until the window has left, it would be destroyed    */
+/* along with ours, so an emptied host stays until it has - and if it   */
+/* never leaves, the tab is put back.                                   */
+/* ------------------------------------------------------------------ */
+static HWND LaunchAndWaitMaster(void) ;
+
+/* Put a tab whose process already runs into the list, without a window.
+   No right to terminate it is asked for: closing a tab that is still on
+   its way must not kill the session. */
+static int MasterExpectTab( const TabParcel *p, int pos )
+{
+    TabEntry *e ;
+    TCITEMA tce ;
+    if( g_nTabs >= MAX_TABS ) return 0 ;
+    e = &g_tabs[g_nTabs] ;
+    memset( e, 0, sizeof(*e) ) ;
+    e->pid     = p->pid ;
+    e->hProc   = OpenProcess( PROCESS_QUERY_INFORMATION|SYNCHRONIZE, FALSE,
+                              p->pid ) ;
+    e->openedTick = GetTickCount() ;
+    e->awaited = GetTickCount() ;
+    if( !e->awaited ) e->awaited = 1 ;
+    strcpy( e->label, p->label ) ;
+    strcpy( e->args,  p->args ) ;
+    strcpy( e->icon,  p->icon ) ;
+    memset( &tce, 0, sizeof(tce) ) ;
+    tce.mask    = TCIF_TEXT ;
+    tce.pszText = e->label[0] ? e->label : "Session" ;
+    TabCtrl_InsertItem( g_hTab, g_nTabs, &tce ) ;
+    g_nTabs++ ;
+    g_lastSpawnTick = GetTickCount() ;
+    if( pos>=0 && pos<g_nTabs-1 ) MasterMoveTab( g_nTabs-1, pos ) ;
+    MasterLayout() ;
+    return 1 ;
+}
+
+/* Where in our strip a tab dropped at this point would go, -1 when the
+   point is not on the strip. All of the band counts, the empty part next
+   to the tabs too. */
+static int MasterDropPos( POINT pt )
+{
+    RECT rc ;
+    int i ;
+    if( IsIconic( g_hMaster ) ) return -1 ;
+    GetWindowRect( g_hMaster, &rc ) ;
+    if( !PtInRect( &rc, pt ) ) return -1 ;
+    ScreenToClient( g_hMaster, &pt ) ;
+    if( pt.y >= TabStripHeight() ) return -1 ;
+    ClientToScreen( g_hMaster, &pt ) ;
+    ScreenToClient( g_hTab, &pt ) ;
+    for( i = 0 ; i < g_nTabs ; i++ ) {
+        RECT ir ;
+        if( TabCtrl_GetItemRect( g_hTab, i, &ir ) &&
+            pt.x < (ir.left+ir.right)/2 ) return i ;
+    }
+    return g_nTabs ;
+}
+
+/* RM_HOVER. Answers whether the point is somewhere a tab can be dropped. */
+static int MasterHover( int over, POINT pt )
+{
+    int pos = ( over && !g_dragging && g_nTabs<MAX_TABS ) ?
+              MasterDropPos( pt ) : -1 ;
+    g_hoverTick = GetTickCount() ;
+    if( pos != g_hoverPos ) {
+        g_hoverPos = pos ;
+        InvalidateRect( g_hTab, NULL, FALSE ) ;
+    }
+    return pos >= 0 ;
+}
+
+/* RM_ADOPT: another host wants to give us a tab */
+static int MasterAdopt( const COPYDATASTRUCT *cd )
+{
+    TabParcel p ;
+    DWORD pid = 0 ;
+    POINT pt ;
+    RECT rc ;
+    if( cd->cbData != sizeof(p) || !cd->lpData || g_dragging ) return 0 ;
+    memcpy( &p, cd->lpData, sizeof(p) ) ;
+    p.label[sizeof(p.label)-1] = '\0' ;
+    p.args[sizeof(p.args)-1]   = '\0' ;
+    p.icon[sizeof(p.icon)-1]   = '\0' ;
+    GetWindowThreadProcessId( (HWND)(DWORD_PTR)p.hwnd, &pid ) ;
+    if( !pid || pid!=p.pid || !SenderIsOurselves( pid ) ) return 0 ;
+    if( MasterTabOfPid( pid ) >= 0 ) return 0 ;
+    GetWindowRect( g_hTab, &rc ) ;
+    pt.x = p.x ; pt.y = rc.top + 1 ;
+    MasterHover( 0, pt ) ;
+    return MasterExpectTab( &p, MasterDropPos( pt ) ) ;
+}
+
+/* Is this window the host of another PuTTY? */
+static int IsTabHost( HWND h )
+{
+    char cls[160] = "" ;
+    size_t n = strlen( TAB_MASTER_CLASS ) ;
+    if( !h || h==g_hMaster ) return 0 ;
+    GetClassNameA( h, cls, sizeof(cls) ) ;
+    return !strncmp( cls, TAB_MASTER_CLASS, n ) &&
+           ( cls[n]=='\0' || cls[n]=='.' ) ;
+}
+
+static int AskHover( HWND host, int over, POINT pt )
+{
+    DWORD_PTR r = 0 ;
+    if( !SendMessageTimeoutA( host, RM_HOVER, (WPARAM)over,
+                              MAKELPARAM( (WORD)(short)pt.x, (WORD)(short)pt.y ),
+                              SMTO_ABORTIFHUNG, 300, &r ) ) return 0 ;
+    return r != 0 ;
+}
+
+/* Find the host whose strip is under the pointer and have it show where
+   the tab would go; the one the pointer has left takes its mark away. */
+static void DragHover( int dragging, POINT pt )
+{
+    HWND host = NULL ;
+    if( dragging ) {
+        host = GetAncestor( WindowFromPoint( pt ), GA_ROOT ) ;
+        if( !IsTabHost( host ) || !AskHover( host, 1, pt ) ) host = NULL ;
+    }
+    if( g_dropHost && g_dropHost!=host ) AskHover( g_dropHost, 0, pt ) ;
+    g_dropHost = host ;
+}
+
+/* Has the drag left our own strip? Some way above and below it still
+   counts as on it, so that an unsteady hand only reorders. */
+static int DragOutside( POINT pt )
+{
+    RECT rc, w ;
+    int slack ;
+    GetWindowRect( g_hTab, &rc ) ;
+    GetWindowRect( g_hMaster, &w ) ;
+    slack = rc.bottom - rc.top ;
+    return pt.x < w.left || pt.x >= w.right ||
+           pt.y < rc.top - slack || pt.y >= rc.bottom + slack ;
+}
+
+/* Can this tab go anywhere at all? Not before it has a window, not while
+   it has a dialog box open, and one at a time. */
+static int TabMayLeave( int index )
+{
+    return index>=0 && index<g_nTabs && g_tabs[index].hwnd &&
+           IsWindow( g_tabs[index].hwnd ) &&
+           IsWindowEnabled( g_tabs[index].hwnd ) && !g_leavingTick ;
+}
+
+/* A new host for a tab dropped on nothing: the size of this one when it is
+   not maximised, with its first tab under the pointer, and all of it on
+   the monitor it was dropped on. */
+static HWND LaunchHostAt( POINT pt )
+{
+    char own[sizeof(g_own)], group[sizeof(g_group)], size[sizeof(g_sizeSpec)] ;
+    WINDOWPLACEMENT wp ;
+    MONITORINFO mi ;
+    HWND host ;
+    int w = 960, h = 620, x, y ;
+
+    memset( &wp, 0, sizeof(wp) ) ; wp.length = sizeof(wp) ;
+    if( GetWindowPlacement( g_hMaster, &wp ) ) {
+        w = wp.rcNormalPosition.right  - wp.rcNormalPosition.left ;
+        h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top ;
+    }
+    x = pt.x - Scale(60) ;
+    y = pt.y - TabStripHeight()/2 ;
+    memset( &mi, 0, sizeof(mi) ) ; mi.cbSize = sizeof(mi) ;
+    if( GetMonitorInfoA( MonitorFromPoint( pt, MONITOR_DEFAULTTONEAREST ),
+                         &mi ) ) {
+        const RECT *wa = &mi.rcWork ;
+        if( w > wa->right - wa->left ) w = wa->right - wa->left ;
+        if( h > wa->bottom - wa->top ) h = wa->bottom - wa->top ;
+        if( x > wa->right - w )  x = wa->right - w ;
+        if( y > wa->bottom - h ) y = wa->bottom - h ;
+        if( x < wa->left ) x = wa->left ;
+        if( y < wa->top )  y = wa->top ;
+    }
+
+    /* these three say what LaunchAndWaitMaster() starts; ours come back */
+    strcpy( own, g_own ) ; strcpy( group, g_group ) ; strcpy( size, g_sizeSpec ) ;
+    g_group[0] = '\0' ;
+    snprintf( g_own, sizeof(g_own), "%lx-%lx",
+              (unsigned long)GetCurrentProcessId(),
+              (unsigned long)GetTickCount() ) ;
+    snprintf( g_sizeSpec, sizeof(g_sizeSpec), "%dx%d%+d%+d", w, h, x, y ) ;
+    host = LaunchAndWaitMaster() ;
+    strcpy( g_own, own ) ; strcpy( g_group, group ) ; strcpy( g_sizeSpec, size ) ;
+    return host ;
+}
+
+/* Give tab 'index' to another host. When that host does not want it, or
+   does not answer, nothing has changed. */
+static int MasterGiveTab( int index, HWND host, POINT pt )
+{
+    TabParcel p ;
+    COPYDATASTRUCT cds ;
+    DWORD_PTR r = 0 ;
+    DWORD hostpid = 0 ;
+    TabEntry *e ;
+
+    if( !host || !TabMayLeave( index ) ) return 0 ;
+    e = &g_tabs[index] ;
+    memset( &p, 0, sizeof(p) ) ;
+    p.pid  = e->pid ;
+    p.hwnd = (ULONGLONG)(DWORD_PTR)e->hwnd ;
+    p.x    = pt.x ;
+    strcpy( p.label, e->label ) ;
+    strcpy( p.args,  e->args ) ;
+    strcpy( p.icon,  e->icon ) ;
+    memset( &cds, 0, sizeof(cds) ) ;
+    cds.dwData = (ULONG_PTR)RM_ADOPT ;
+    cds.cbData = sizeof(p) ;
+    cds.lpData = &p ;
+    if( !SendMessageTimeoutA( host, WM_COPYDATA,
+                              (WPARAM)GetCurrentProcessId(), (LPARAM)&cds,
+                              SMTO_ABORTIFHUNG, 2000, &r ) || !r ) return 0 ;
+
+    g_leaving = *e ;
+    g_leaving.hProc = NULL ; g_leaving.hIcon = NULL ;   /* closed below */
+    g_leavingTick = GetTickCount() ;
+    if( !g_leavingTick ) g_leavingTick = 1 ;
+    MasterRemoveTab( index ) ;
+    ShowWindow( g_leaving.hwnd, SW_HIDE ) ;
+
+    GetWindowThreadProcessId( host, &hostpid ) ;
+    AllowSetForegroundWindow( hostpid ) ;
+    PostMessageA( host, RM_EMBED, (WPARAM)g_leaving.pid,
+                  (LPARAM)g_leaving.hwnd ) ;
+    SetTimer( g_hMaster, LEAVE_TIMER, 50, NULL ) ;
+    return 1 ;
+}
+
+static void MasterCheckLeaving(void)
+{
+    if( g_leavingTick && IsWindow( g_leaving.hwnd ) &&
+        GetAncestor( g_leaving.hwnd, GA_PARENT )==g_hMaster ) {
+        TabParcel p ;
+        if( GetTickCount()-g_leavingTick <= HANDOVER_MS ) return ;
+        /* it was never collected: have it back */
+        memset( &p, 0, sizeof(p) ) ;
+        p.pid = g_leaving.pid ;
+        strcpy( p.label, g_leaving.label ) ;
+        strcpy( p.args,  g_leaving.args ) ;
+        strcpy( p.icon,  g_leaving.icon ) ;
+        if( MasterExpectTab( &p, -1 ) )
+            MasterEmbed( g_leaving.pid, g_leaving.hwnd ) ;
+    }
+    g_leavingTick = 0 ;
+    KillTimer( g_hMaster, LEAVE_TIMER ) ;
+    if( g_nTabs==0 ) DestroyWindow( g_hMaster ) ;
+}
+
+/* The button was let go away from our strip */
+static void MasterDropOutside( int index, POINT pt )
+{
+    HWND host = g_dropHost ;
+    g_dropHost = NULL ;
+    if( !TabMayLeave( index ) ) {
+        if( host ) AskHover( host, 0, pt ) ;
+        return ;
+    }
+    if( !host ) {
+        /* the only tab of a window, dropped on nothing, is where it was */
+        if( g_nTabs < 2 ) return ;
+        host = LaunchHostAt( pt ) ;
+    }
+    MasterGiveTab( index, host, pt ) ;
+}
+
+/* subclass of the tab control: close cross, middle click, and dragging a
+   tab along the strip or to another window */
 static LRESULT CALLBACK TabSubclassProc( HWND hwnd, UINT message,
                             WPARAM wParam, LPARAM lParam )
 {
@@ -1991,8 +2329,17 @@ static LRESULT CALLBACK TabSubclassProc( HWND hwnd, UINT message,
             g_closeArmed = -1 ;      /* this is a drag, not a close */
         }
         if( g_dragging ) {
-            /* the tab itself moves, so the pointer stays a plain arrow */
-            int to = TabDropIndex( hwnd, pt.x ) ;
+            /* Along the strip the tab itself moves, so the pointer stays a
+               plain arrow. Away from it only the pointer can say that
+               letting go would move the tab out. */
+            POINT sp = pt ;
+            int out, to ;
+            ClientToScreen( hwnd, &sp ) ;
+            out = DragOutside( sp ) && TabMayLeave( g_dragFrom ) ;
+            DragHover( out, sp ) ;
+            SetCursor( LoadCursor( NULL, out && ( g_dropHost || g_nTabs>1 ) ?
+                                         IDC_SIZEALL : IDC_ARROW ) ) ;
+            to = out ? g_dragFrom : TabDropIndex( hwnd, pt.x ) ;
             if( to>=0 && to!=g_dragFrom ) {
                 MasterMoveTab( g_dragFrom, to ) ;
                 g_dragFrom = to ;
@@ -2001,14 +2348,26 @@ static LRESULT CALLBACK TabSubclassProc( HWND hwnd, UINT message,
         }
     }
     if( message==WM_LBUTTONUP && (g_dragFrom>=0 || g_closeArmed>=0) ) {
-        int drop, wasDragging = g_dragging ;
+        int drop, wasDragging = g_dragging, from = g_dragFrom ;
         int armed = g_closeArmed ;
         TC_HITTESTINFO hi ;
         hi.pt.x = (short)LOWORD(lParam) ; hi.pt.y = (short)HIWORD(lParam) ;
         drop = TabCtrl_HitTest( hwnd, &hi ) ;
         g_dragFrom = -1 ; g_dragging = 0 ; g_closeArmed = -1 ;
         if( wasDragging ) {
+            POINT sp = hi.pt ;
+            HWND host ;
+            ClientToScreen( hwnd, &sp ) ;
+            if( DragOutside( sp ) ) DragHover( TabMayLeave( from ), sp ) ;
+            host = g_dropHost ;
+            g_dropHost = NULL ;      /* or losing the capture clears it */
             ReleaseCapture() ;       /* already where it was dragged to */
+            SetCursor( LoadCursor( NULL, IDC_ARROW ) ) ;
+            if( DragOutside( sp ) ) {
+                g_dropHost = host ;
+                MasterDropOutside( from, sp ) ;
+                if( g_nTabs==0 || g_leavingTick ) return 0 ;
+            }
             MasterFocusCurrentTab() ;
             return 0 ;
         }
@@ -2027,6 +2386,10 @@ static LRESULT CALLBACK TabSubclassProc( HWND hwnd, UINT message,
         }
     }
     if( message==WM_CAPTURECHANGED ) {
+        if( g_dropHost ) {
+            POINT sp = { 0, 0 } ;
+            DragHover( 0, sp ) ;
+        }
         g_dragFrom = -1 ; g_dragging = 0 ; g_closeArmed = -1 ;
     }
     if( message==WM_MBUTTONUP ) {
@@ -2396,11 +2759,13 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
 
       case WM_TIMER:
         if( wParam==1 ) MasterPoll() ;
+        if( wParam==LEAVE_TIMER ) MasterCheckLeaving() ;
         return 0 ;
 
       case WM_CLOSE:
         if( g_nTabs==0 ) {
-            DestroyWindow( hwnd ) ;
+            /* a window on its way out would be destroyed with ours */
+            if( !g_leavingTick ) DestroyWindow( hwnd ) ;
         } else {
             int i ;
             for( i = 0 ; i < g_nTabs ; i++ ) MasterCloseTab( i ) ;
@@ -2508,6 +2873,10 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
             }
             return TRUE ;
         }
+        if( ((COPYDATASTRUCT*)lParam)->dwData == (ULONG_PTR)RM_ADOPT ) {
+            if( !SenderIsOurselves( (DWORD)wParam ) ) return FALSE ;
+            return MasterAdopt( (COPYDATASTRUCT*)lParam ) ;
+        }
         if( ((COPYDATASTRUCT*)lParam)->dwData == (ULONG_PTR)RM_ICON ) {
             COPYDATASTRUCT *cd = (COPYDATASTRUCT*)lParam ;
             int idx ;
@@ -2533,6 +2902,11 @@ static LRESULT CALLBACK MasterWndProc( HWND hwnd, UINT message,
             if( SenderIsOurselves( (DWORD)wParam ) )
                 MasterEmbed( (DWORD)wParam, (HWND)lParam ) ;
             return 0 ;
+        }
+        if( message==RM_HOVER ) {
+            POINT pt ;
+            pt.x = (short)LOWORD(lParam) ; pt.y = (short)HIWORD(lParam) ;
+            return MasterHover( wParam!=0, pt ) ;
         }
         if( message==RM_SWITCH ) {
             MasterSwitch( (DWORD)wParam, (LONG)lParam ) ;
@@ -2835,9 +3209,25 @@ void TabsFixupChildConf( Conf *conf )
 /* ------------------------------------------------------------------ */
 /* Child side: embed my terminal window into the master                */
 /* ------------------------------------------------------------------ */
+/* The host we are in. It changes when our tab is dragged to another window,
+   and the parent of the terminal always says which it is by now. */
+static HWND ChildMaster(void)
+{
+    char cls[160] = "" ;
+    HWND parent = g_selfHwnd ? GetAncestor( g_selfHwnd, GA_PARENT ) : NULL ;
+    if( parent ) {
+        GetClassNameA( parent, cls, sizeof(cls) ) ;
+        if( !strncmp( cls, TAB_MASTER_CLASS, strlen(TAB_MASTER_CLASS) ) )
+            g_masterHwnd = parent ;
+    }
+    return ( g_masterHwnd && IsWindow(g_masterHwnd) ) ? g_masterHwnd : NULL ;
+}
+
 void TabsEmbedMyself( HWND self )
 {
     LONG_PTR style ;
+
+    g_selfHwnd = self ;
 
     if( g_masterHwnd==NULL || !IsWindow(g_masterHwnd) ) {
         /* no master: behave as a classic window */
@@ -2880,7 +3270,7 @@ void TabsPublishIcon( const char *iconfile )
     DWORD_PTR result = 0 ;
 
     if( !TabsChildMode() ) return ;
-    if( !g_masterHwnd || !IsWindow(g_masterHwnd) ) return ;
+    if( !ChildMaster() ) return ;
 
     if( iconfile && iconfile[0] && strlen(iconfile) < MAX_PATH &&
         GetFileAttributesA(iconfile) != INVALID_FILE_ATTRIBUTES ) {
@@ -2910,8 +3300,8 @@ int TabsRequestNewTab( const char *args, Conf *conf )
     COPYDATASTRUCT cds ;
     LRESULT res ;
 
-    if( g_masterHwnd && IsWindow(g_masterHwnd) ) master = g_masterHwnd ;
-    else master = FindTabMaster() ;
+    master = ChildMaster() ;
+    if( !master ) master = FindTabMaster() ;
     if( !master ) return 0 ;
 
     named = PrefixTabName( args, conf ) ;
@@ -2960,8 +3350,8 @@ void TabsSelectMyTab(void)
 {
     HWND master = NULL ;
     if( !TabsChildMode() ) return ;
-    master = g_masterHwnd ;
-    if( !master || !IsWindow(master) ) master = FindTabMaster() ;
+    master = ChildMaster() ;
+    if( !master ) master = FindTabMaster() ;
     if( master )
         PostMessageA( master, RM_SWITCH, (WPARAM)GetCurrentProcessId(),
                       (LPARAM)(LONG)TABS_SWITCH_SELF ) ;
@@ -2979,8 +3369,8 @@ void TabsSendSwitch( int delta )
 {
     HWND master = NULL ;
     if( !TabsChildMode() ) return ;
-    master = g_masterHwnd ;
-    if( !master || !IsWindow(master) ) master = FindTabMaster() ;
+    master = ChildMaster() ;
+    if( !master ) master = FindTabMaster() ;
     if( master )
         PostMessageA( master, RM_SWITCH,
                       (WPARAM)GetCurrentProcessId(), (LPARAM)(LONG)delta ) ;
